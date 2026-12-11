@@ -10,9 +10,8 @@
   <header class="topbar">
     <div class="brand"><img class="logo" src="icon.svg" alt=""> Signy</div>
     <nav class="tabs" role="tablist" aria-label="Modes">
-      <button role="tab" data-mode="single" class="tab active">Single</button>
-      <button role="tab" data-mode="multiple" class="tab">Multiple</button>
-      <button role="tab" data-mode="batch" class="tab">Batch</button>
+      <button role="tab" data-mode="sign" class="tab active">Sign</button>
+      <button role="tab" data-mode="batch" class="tab">Bulk sign</button>
       <button role="tab" data-mode="signatures" class="tab">Signatures</button>
       <button role="tab" data-mode="verify" class="tab">Verify</button>
     </nav>
@@ -20,9 +19,10 @@
     <div id="status" class="status" role="status" aria-live="polite"></div>
   </header>
 
-  <!-- Signing workspace: Single and Multiple -->
+  <!-- Signing workspace: one or more documents, each with its own fields -->
   <main id="view-sign" class="workspace">
     <aside class="sidebar panel">
+      <p class="intro">Sign one or more PDFs, each with its own fields. For the same fields on many files, use <button type="button" class="link" data-goto="batch">Bulk sign</button>.</p>
       <h2>Documents</h2>
       <div class="row gap">
         <button id="btnAddFiles" class="btn">Add PDFs</button>
@@ -30,6 +30,10 @@
       </div>
       <ul id="docList" class="doclist"></ul>
       <p class="hint" id="docHint"></p>
+      <h2>Templates</h2>
+      <p class="hint">A template remembers where your fields go, so you can reuse them on another PDF.</p>
+      <ul id="tplList" class="doclist"></ul>
+      <button id="btnTplSave" class="btn ghost wide">Save these fields as a template</button>
       <h2>Output</h2>
       <div class="row gap">
         <input id="outDir" class="input" readonly placeholder="Choose an output folder">
@@ -37,15 +41,6 @@
       </div>
       <label class="check"><input type="checkbox" id="appendCert" checked> Add a Certificate of Completion page</label>
       <div id="digitalSign" class="digital"></div>
-      <h2>Templates</h2>
-      <div class="row gap">
-        <select id="tplSelect" class="input"></select>
-        <button id="btnTplLoad" class="btn ghost">Load</button>
-      </div>
-      <div class="row gap">
-        <input id="tplName" class="input" placeholder="Template name">
-        <button id="btnTplSave" class="btn ghost">Save</button>
-      </div>
     </aside>
 
     <section class="viewer-wrap">
@@ -56,6 +51,7 @@
           <button class="btn tool" data-tool="date">Date</button>
           <button class="btn tool" data-tool="text">Text</button>
           <button class="btn tool" data-tool="checkbox">Checkbox</button>
+          <button class="btn ghost tool-done hidden" title="Stop placing fields (Esc)">Done</button>
         </div>
         <div class="group">
           <button id="btnPrev" class="btn ghost" aria-label="Previous page">&#8249;</button>
@@ -67,7 +63,7 @@
         </div>
       </div>
       <div id="viewer" class="viewer" tabindex="0">
-        <div class="empty" id="viewerEmpty">Add a PDF to start placing fields.</div>
+        <div class="empty" id="viewerEmpty">Drop PDFs or a folder here, or use <strong>Add PDFs</strong>.</div>
       </div>
     </section>
 
@@ -96,34 +92,27 @@
   <!-- Batch workspace -->
   <main id="view-batch" class="workspace hidden">
     <aside class="sidebar panel">
-      <h2>1. Template</h2>
-      <p class="hint">Place the fields once on the template. Every document in the batch gets the same layout.</p>
+      <p class="intro">Put the same fields on many documents and sign them all at once.</p>
+      <h2>1. Documents</h2>
       <div class="row gap">
-        <button id="btnBatchTemplate" class="btn">Choose template PDF</button>
-      </div>
-      <div class="row gap">
-        <select id="batchTplSelect" class="input"></select>
-        <button id="btnBatchTplLoad" class="btn ghost">Load</button>
-      </div>
-      <div class="row gap">
-        <input id="batchTplName" class="input" placeholder="Template name">
-        <button id="btnBatchTplSave" class="btn ghost">Save</button>
-      </div>
-      <h2>2. Documents</h2>
-      <div class="row gap">
-        <button id="btnBatchFiles" class="btn ghost">Add PDFs</button>
+        <button id="btnBatchFiles" class="btn">Add PDFs</button>
         <button id="btnBatchFolder" class="btn ghost">Add folder</button>
       </div>
       <ul id="batchInputs" class="doclist"></ul>
-      <h2>3. Data (optional CSV)</h2>
-      <p class="hint">One row per document (or one row per copy when a single PDF is listed). Columns map to fields in the inspector.</p>
+      <p class="hint" id="batchDocHint"></p>
+      <h2>2. Fields</h2>
+      <p class="hint">Place them on the page using the buttons above it. Every document gets the same ones. To reuse them next time, save them as a template.</p>
+      <ul id="batchTplList" class="doclist"></ul>
+      <button id="btnBatchTplSave" class="btn ghost wide">Save these fields as a template</button>
+      <h2>3. Spreadsheet (optional)</h2>
+      <p class="hint">Fill text and date fields from a CSV file, with one row for each document. Add a single document to get one copy per row. Click a field to choose its column.</p>
       <div class="row gap">
         <input id="csvPath" class="input" readonly placeholder="No CSV">
         <button id="btnCsv" class="btn ghost">Browse</button>
         <button id="btnCsvClear" class="btn ghost hidden">Clear</button>
       </div>
       <p id="csvInfo" class="hint"></p>
-      <h2>4. Output</h2>
+      <h2>4. Save signed files to</h2>
       <div class="row gap">
         <input id="batchOut" class="input" readonly placeholder="Choose an output folder">
         <button id="btnBatchOut" class="btn ghost">Browse</button>
@@ -140,10 +129,11 @@
           <button class="btn tool" data-tool="date">Date</button>
           <button class="btn tool" data-tool="text">Text</button>
           <button class="btn tool" data-tool="checkbox">Checkbox</button>
+          <button class="btn ghost tool-done hidden" title="Stop placing fields (Esc)">Done</button>
         </div>
         <div class="group">
           <button id="bPrev" class="btn ghost" aria-label="Previous page">&#8249;</button>
-          <span id="bPageInfo" class="muted">No template</span>
+          <span id="bPageInfo" class="muted">No document</span>
           <button id="bNext" class="btn ghost" aria-label="Next page">&#8250;</button>
           <button id="bZoomOut" class="btn ghost" aria-label="Zoom out">&minus;</button>
           <span id="bZoomInfo" class="muted">100%</span>
@@ -151,12 +141,12 @@
         </div>
       </div>
       <div id="bViewer" class="viewer" tabindex="0">
-        <div class="empty">Choose a template PDF to place the batch fields.</div>
+        <div class="empty">Drop PDFs or a folder here. You place the fields once, on one of them.</div>
       </div>
     </section>
 
     <aside class="panel signpanel">
-      <h2>Batch signer</h2>
+      <h2>Signer</h2>
       <label class="field-label">Name shown on the certificate
         <input id="batchSigner" class="input" value="Signer 1">
       </label>
@@ -168,10 +158,10 @@
       </div>
       <p id="batchSigInfo" class="hint"></p>
       <h2>Selected field</h2>
-      <div id="bInspector" class="inspector muted">Click a field on the template to edit it.</div>
+      <div id="bInspector" class="inspector muted">Click a field on the page to edit it.</div>
       <div class="finish">
         <p id="batchMsg" class="hint"></p>
-        <button id="btnBatchRun" class="btn primary wide">Run batch</button>
+        <button id="btnBatchRun" class="btn primary wide">Sign all</button>
         <div id="batchProgress" class="progress hidden"><div id="batchBar"></div></div>
       </div>
       <div id="batchResults" class="results"></div>
@@ -255,6 +245,22 @@
       </div>
     </form>
   </dialog>
+
+  <!-- Name for a new template -->
+  <dialog id="tplDialog" class="dialog narrow" aria-labelledby="tplTitle">
+    <form method="dialog" class="dialog-body">
+      <h2 id="tplTitle">Save as template</h2>
+      <p class="hint">Saves where the fields are and their settings. The document and your signature are not saved.</p>
+      <input id="tplName" class="input" maxlength="80" autocomplete="off" aria-label="Template name" placeholder="For example: Client agreement">
+      <div class="dialog-actions reverse">
+        <button type="submit" value="ok" class="btn primary">Save template</button>
+        <button type="submit" value="cancel" class="btn ghost">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Shown while files are dragged over the window -->
+  <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true"><div id="dropText"></div></div>
 
   <!-- Certificate password -->
   <dialog id="passDialog" class="dialog narrow" aria-labelledby="passTitle">

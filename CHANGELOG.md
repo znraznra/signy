@@ -1,8 +1,40 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (preview), 11 December 2026
+
+An update that makes Signy easier to use.
+
+### What changed
+
+**Easier signing**
+
+- **Drag and drop.** Drop PDFs or a folder onto the window. You can also drop a CSV spreadsheet in Bulk sign, a signature image in Signatures, or a signed PDF in Verify.
+- **Two signing screens instead of three.** **Sign** replaces Single and Multiple. **Batch** is now **Bulk sign**.
+- **No separate template PDF in Bulk sign.** Add your documents and place the fields on any one of them.
+- **Simpler templates.** Save your fields under a name, then click the name to use them again. You can now delete templates too.
+
+**Easier to fix mistakes**
+
+- A field tool stays on while you place several fields. Press **Done** or Esc to stop.
+- Every field on the page has an **×** to remove it.
+- You can remove a signature or initials you added, any time before you sign.
+
+**Also**
 
 - Only one copy of Signy runs at a time. Opening it again brings the open window to the front.
+
+### Downloads
+
+| File | Choose it if |
+|---|---|
+| `Signy_0.1.1_x64_en-US.msi` | You want Signy installed, with a Start menu entry. |
+| `Signy-0.1.1-portable.zip` | You want to unzip it and run `signy.exe` without installing. |
+
+You need 64-bit Windows 10 or 11. The downloads are not code-signed yet, so Windows may show "Windows protected your PC". If you trust this page, choose **More info**, then **Run anyway**.
+
+Close Signy before you update. Your signatures and templates are kept.
+
+This is still a preview, and the limits listed for [0.1.0](https://github.com/znraznra/signy/releases/tag/v0.1.0) still apply.
 
 ## 0.1.0 (preview), 11 December 2026
 

@@ -31,14 +31,14 @@ Signy places signature, initials, date, text and checkbox fields on a PDF, colle
 
 ## Features
 
-- **Single.** Open one PDF, place fields, have each signer fill theirs, then *Sign and seal*.
-- **Multiple.** Open several PDFs. Each has its own fields, and all of them are signed in one step by the same signers.
-- **Batch.** Place fields once on a template, apply it to many PDFs, and optionally fill text and date fields from a CSV with one row per document.
-- **Fields.** Signature, initials, date, text and checkbox fields, with a required flag, a default value, a signer assignment, and CSV column mapping for batch.
+- **Sign.** Open one PDF or several, place fields, have each signer fill theirs, then *Sign and seal*. Each document has its own fields.
+- **Bulk sign.** Place fields once and every document gets them. Optionally fill text and date fields from a CSV with one row per document, or one row per copy of a single document.
+- **Drag and drop.** Drop PDFs or a folder to sign them, a CSV in Bulk sign, an image in Signatures, or a signed PDF in Verify.
+- **Fields.** Signature, initials, date, text and checkbox fields, with a required flag, a default value, a signer assignment, and CSV column mapping for bulk signing. A field tool stays on until you press *Done* or Escape. Each field has an × to remove it, and a chosen signature can be removed before you sign.
 - **Multiple signers.** Add signers, assign each one fields, then capture each signer's signature in turn.
-- **Templates.** Save field layouts by name and load them again.
+- **Templates.** Save where the fields go under a name, then click the name to put them on another document.
 - **Signature library.** Draw, type or upload a signature (PNG or JPEG, with optional white-background removal). Rename, set a default for each kind, or delete.
-- **Frequent signatures.** Every use is counted. The most used signatures appear as quick-access chips while signing, in the batch panel, and at the top of the library.
+- **Frequent signatures.** Every use is counted. The most used signatures appear as quick-access chips while signing, on the Bulk sign screen, and at the top of the library.
 - **Certificate of Completion.** An optional last page listing the document hash, the signers, the time, and every field value.
 - **Tamper-evident seal.** Each signed PDF carries a seal inside it, recording the hashes with an Ed25519 signature. The **Verify** tab checks it. There are no extra files to keep with it.
 - **Digital signatures (PAdES).** Sign with your own certificate file, Windows certificate or USB token, at levels B-B to B-LTA. See [Digital signatures](#digital-signatures-pades).
@@ -102,14 +102,14 @@ Signed output goes to the folder you choose, as one PDF with its seal inside. Fi
 
 ## Keyboard shortcuts
 
-These keys work while a document is open in Single, Multiple or Batch mode.
+These keys work while a document is open in Sign or Bulk sign.
 
 | Key | What happens |
 |---|---|
 | Delete / Backspace | Remove the selected field |
 | Escape | Leave the placement tool |
 
-The keys are ignored while the focus is in a text box, a text area or a drop-down list.
+Delete and Backspace are ignored while the focus is in a text box, a text area or a drop-down list.
 
 ## Building for development
 

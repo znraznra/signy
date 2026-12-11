@@ -54,7 +54,7 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
 .btn.ghost { background: #fff; color: var(--accent); border-color: var(--line); }
 .btn.primary { background: var(--accent); border-color: var(--accent); }
 .btn.wide { width: 100%; padding: 10px; font-weight: 600; }
-.btn.tool[aria-pressed="true"] { outline: 2px solid var(--accent-2); outline-offset: 1px; }
+.btn.tool[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); outline: 2px solid var(--accent-2); outline-offset: 1px; }
 .chip {
   font: inherit; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: #fff; cursor: pointer;
 }
@@ -93,12 +93,18 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
 .page.placing .overlay { cursor: crosshair; }
 .field {
   position: absolute; border: 1.5px dashed var(--c, #2f6fb3); background: color-mix(in srgb, var(--c, #2f6fb3) 10%, transparent);
-  font-size: 11px; color: var(--c, #2f6fb3); display: flex; align-items: center; padding: 0 4px; overflow: hidden;
+  font-size: 11px; color: var(--c, #2f6fb3); display: flex; align-items: center; padding: 0 4px;
   user-select: none; cursor: move; border-radius: 3px;
 }
 .field.selected { border-style: solid; box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--c, #2f6fb3); }
 .field.done { border-style: solid; }
-.field .tag { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.field .tag { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.field .remove {
+  position: absolute; top: -9px; right: -9px; width: 17px; height: 17px; padding: 0; border-radius: 50%; z-index: 1;
+  display: flex; align-items: center; justify-content: center; font: 700 13px/1 system-ui, sans-serif;
+  background: #fff; color: var(--c, #2f6fb3); border: 1.5px solid var(--c, #2f6fb3); cursor: pointer;
+}
+.field .remove:hover { background: var(--bad); border-color: var(--bad); color: #fff; }
 .field .handle {
   position: absolute; right: -5px; bottom: -5px; width: 10px; height: 10px; background: #fff;
   border: 1.5px solid var(--c, #2f6fb3); border-radius: 2px; cursor: nwse-resize;
@@ -106,7 +112,7 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
 .field.filled::before { content: "✓"; margin-right: 3px; font-weight: 700; }
 
 /* A filled field shows its value as it will be stamped. The label moves above the box. */
-.field.previewing { overflow: visible; padding: 0; background: color-mix(in srgb, var(--c, #2f6fb3) 5%, transparent); }
+.field.previewing { padding: 0; background: color-mix(in srgb, var(--c, #2f6fb3) 5%, transparent); }
 .field.previewing::before { content: none; }
 .field.previewing .tag {
   display: none; position: absolute; left: -1px; bottom: calc(100% + 5px); padding: 1px 5px; border-radius: 3px;
@@ -196,3 +202,17 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
 .panel .sigcheck h3 { margin: 0; }
 .verify .line > span:first-child { flex: 0 0 1em; text-align: center; }
 .verify .key { word-break: break-all; font-size: 12px; }
+
+/* screen intros, template rows and drag and drop */
+.intro { margin: 0 0 4px; font-size: 13px; line-height: 1.45; }
+.link { font: inherit; background: none; border: 0; padding: 0; color: var(--accent-2); text-decoration: underline; cursor: pointer; }
+.panel .btn.wide.ghost { font-weight: 400; padding: 7px; }
+.doclist .apply { flex: 1; min-width: 0; text-align: left; font: inherit; background: none; border: 0; padding: 0; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: inherit; }
+.doclist li.tpl:hover { border-color: var(--accent-2); }
+.drop-overlay {
+  position: fixed; inset: 0; z-index: 50; pointer-events: none; display: flex; align-items: center; justify-content: center;
+  background: rgba(30,58,95,.35); border: 3px dashed var(--accent-2);
+}
+.drop-overlay > div { background: #fff; color: var(--accent); font-size: 16px; font-weight: 600; padding: 18px 26px; border-radius: 10px; box-shadow: 0 10px 40px rgba(0,0,0,.3); max-width: 80vw; text-align: center; }
+.doclist li.none { border-style: dashed; cursor: default; }
+.fill-item .row, #batchSigInfo .row { flex-wrap: wrap; }

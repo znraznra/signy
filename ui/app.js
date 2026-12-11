@@ -44,7 +44,7 @@ function setStatus(text, isError = false) {
 
 // ---------------------------------------------------------------- state
 const S = {
-  mode: "single",
+  mode: "sign",
   docs: [],
   active: 0,
   signers: ["Signer 1"],
@@ -55,7 +55,9 @@ const S = {
   library: [],
 };
 const B = {
-  tpl: null, // { path, name, pdf, pages, fields, values }
+  doc: null, // the document on screen: { path, name, pdf, pages, fields, values }
+  layout: { fields: [], values: {} }, // kept while no document is on screen
+  ticket: 0,
   inputs: [], // document paths
   rows: [],
   headers: [],
@@ -117,6 +119,10 @@ class Viewer {
     this.pages = [];
     this.el.innerHTML = "";
     if (!doc) {
+      if (this.tool) {
+        this.setTool(null);
+        this.o.onToolDone?.();
+      }
       if (this.empty) this.el.append(this.empty);
       this.o.onPage?.(0, 0);
       return;
@@ -243,7 +249,8 @@ class Viewer {
       el.style.height = f.h * 100 + "%";
       el.style.setProperty("--c", this.o.colorFor(f.signer));
       const extra = this.o.fieldLabel?.(f) ?? f.signer;
-      el.innerHTML = `<span class="tag">${esc(KIND_LABEL[f.kind])}${extra ? " · " + esc(extra) : ""}</span><span class="handle"></span>`;
+      el.innerHTML = `<span class="tag">${esc(KIND_LABEL[f.kind])}${extra ? " · " + esc(extra) : ""}</span><span class="handle"></span>
+        <button type="button" class="remove" tabindex="-1" title="Remove this field" aria-label="Remove ${KIND_LABEL[f.kind]} field">×</button>`;
       p.overlay.append(el);
       const value = this.o.preview?.(this.doc, f);
       if (value) this.drawPreview(p, f, el, value);
@@ -304,6 +311,13 @@ class Viewer {
     if (!p) return;
     const handle = e.target.closest(".handle");
     const el = e.target.closest(".field");
+    if (el && e.target.closest(".remove")) {
+      this.sel = el.dataset.id;
+      this.removeSelected();
+      this.o.onSelect?.(null);
+      e.preventDefault();
+      return;
+    }
     if (handle && el) {
       const f = this.field(el.dataset.id);
       this.select(f.id);
@@ -400,8 +414,6 @@ class Viewer {
       defaultValue: null,
     };
     this.doc.fields.push(f);
-    this.setTool(null);
-    this.o.onToolDone?.();
     this.sel = f.id;
     this.o.onSelect?.(f.id);
     this.o.onChange?.();
@@ -468,17 +480,41 @@ function renderDocList() {
   $("#docHint").textContent = S.docs.length
     ? `${S.docs.length} document${S.docs.length > 1 ? "s" : ""}. Use the tools above the page to place fields.`
     : "No documents yet.";
+  $("#btnTplSave").disabled = !curDoc()?.fields.length;
 }
 
 function renderToolButtons() {
   $$("#view-sign .tool").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tool === signViewer.tool)));
   $$("#view-batch .tool").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tool === batchViewer.tool)));
+  $("#view-sign .tool-done").classList.toggle("hidden", !signViewer.tool);
+  $("#view-batch .tool-done").classList.toggle("hidden", !batchViewer.tool);
+}
+
+// A field tool stays on, so several fields can be placed in a row, until the user stops it.
+function stopPlacing() {
+  signViewer.setTool(null);
+  batchViewer.setTool(null);
+  renderToolButtons();
 }
 
 function renderSigners() {
   $("#signerSelect").innerHTML = S.signers.map((s) => `<option ${s === S.signer ? "selected" : ""}>${esc(s)}</option>`).join("");
   $("#signerName").value = S.signer;
   $("#activeSignerName").textContent = S.signer;
+}
+
+// Takes a chosen signature or initials off the page again. One choice fills every
+// field of that kind for the signer, so removing it empties all of them.
+function unsign(signer, kind) {
+  delete S.captured[signer]?.[kind];
+  renderSign();
+  setStatus(`${KIND_LABEL[kind]} removed from ${signer}'s fields. The fields stay where they are.`);
+}
+
+function unsignBatch(kind) {
+  delete B.captured[kind];
+  renderBatch();
+  setStatus(`${KIND_LABEL[kind]} removed. The fields stay where they are.`);
 }
 
 function renderInspector() {
@@ -501,6 +537,7 @@ function renderInspector() {
     ${f.kind === "checkbox"
       ? `<label class="check"><input type="checkbox" id="insDefChk" ${f.defaultValue === "checked" ? "checked" : ""}> Checked by default</label>`
       : ""}
+    ${S.captured[f.signer]?.[f.kind] ? `<button id="insUnsign" class="btn ghost">Remove ${f.kind}</button>` : ""}
     <button id="insDelete" class="btn ghost">Delete field</button>`;
   $("#insSigner").onchange = (e) => {
     f.signer = e.target.value;
@@ -518,6 +555,7 @@ function renderInspector() {
     f.defaultValue = e.target.checked ? "checked" : null;
     renderSign();
   });
+  $("#insUnsign")?.addEventListener("click", () => unsign(f.signer, f.kind));
   $("#insDelete").onclick = () => signViewer.removeSelected();
 }
 
@@ -568,7 +606,8 @@ function renderFillList() {
         const c = cap[f.kind];
         control = c
           ? `<div class="row gap"><img src="${c.dataUrl}" alt="" style="height:28px;max-width:120px;object-fit:contain"><span class="badge def">Signed</span>
-               <button class="chip" data-choose="${f.kind}">Change</button></div>`
+               <button class="chip" data-choose="${f.kind}">Change</button>
+               <button class="chip" data-unsign="${f.kind}">Remove</button></div>`
           : `<div class="row gap"><span class="badge">Not signed</span><button class="chip" data-choose="${f.kind}">Choose…</button></div>`;
       } else if (f.kind === "checkbox") {
         control = `<label class="check"><input type="checkbox" data-fill="${f.id}" ${valueFor(doc, f, null)?.checked ? "checked" : ""}> Checked</label>`;
@@ -592,6 +631,7 @@ function renderFillList() {
         renderSign();
       });
   });
+  $$("[data-unsign]", box).forEach((b) => (b.onclick = () => unsign(S.signer, b.dataset.unsign)));
   $$("[data-fill]", box).forEach((el) => {
     const id = el.dataset.fill;
     const doc = S.docs.find((d) => d.fields.some((f) => f.id === id));
@@ -644,21 +684,17 @@ async function setActiveDoc(i) {
 }
 
 async function addDocs(paths) {
-  const fresh = S.mode === "single" ? paths : paths.filter((p) => !S.docs.some((d) => d.path === p));
+  const isNew = (p) => !S.docs.some((d) => d.path === p);
+  const fresh = [...new Set(paths)].filter(isNew);
   if (!fresh.length) return setStatus("Those documents are already open.");
   const opened = await openAll(fresh);
-  if (!opened.length) return;
-  if (S.mode === "single") {
-    S.docs = [opened[0]];
-    await setActiveDoc(0);
-  } else {
-    const first = S.docs.length;
-    S.docs.push(...opened);
-    await setActiveDoc(first);
-  }
-  const added = S.mode === "single" ? 1 : opened.length;
+  const added = opened.filter((d) => isNew(d.path));
+  if (!added.length) return;
+  const first = S.docs.length;
+  S.docs.push(...added);
+  await setActiveDoc(first);
   const failed = fresh.length - opened.length;
-  setStatus(`${added} document${added > 1 ? "s" : ""} added.${failed ? ` ${failed} could not be opened.` : ""}`, failed > 0);
+  setStatus(`${added.length} document${added.length > 1 ? "s" : ""} added.${failed ? ` ${failed} could not be opened.` : ""}`, failed > 0);
 }
 
 // ---------------------------------------------------------------- digital signature (PAdES)
@@ -884,7 +920,7 @@ const batchViewer = new Viewer($("#bViewer"), {
   },
   onChange: () => renderBatch(),
   onToolDone: () => renderToolButtons(),
-  onPage: (n, t) => ($("#bPageInfo").textContent = t ? `Page ${n} of ${t}` : "No template"),
+  onPage: (n, t) => ($("#bPageInfo").textContent = t ? `Page ${n} of ${t}` : "No document"),
   onZoom: (z) => ($("#bZoomInfo").textContent = Math.round(z * 100) + "%"),
 });
 B.signer = "Signer 1";
@@ -895,7 +931,8 @@ function renderBatch() {
   renderBatchInspector();
   renderBatchSig();
   const n = B.inputs.length;
-  const sigFields = B.tpl ? B.tpl.fields.filter((f) => f.kind === "signature" || f.kind === "initials").length : 0;
+  const sigFields = B.doc ? B.doc.fields.filter((f) => f.kind === "signature" || f.kind === "initials").length : 0;
+  $("#btnBatchTplSave").disabled = !B.doc?.fields.length;
   $("#batchMsg").textContent =
     `${n} document${n === 1 ? "" : "s"}` +
     (B.rows.length ? ` · ${B.rows.length} CSV rows` : "") +
@@ -905,12 +942,16 @@ function renderBatch() {
 
 function renderBatchInputs() {
   $("#batchInputs").innerHTML = B.inputs
-    .map((p, i) => `<li><span class="name" title="${esc(p)}">${esc(baseName(p))}</span><button class="x" data-rm="${i}" aria-label="Remove">×</button></li>`)
+    .map(
+      (p, i) => `<li class="${p === B.doc?.path ? "active" : ""}" data-i="${i}"><span class="name" title="${esc(p)}">${esc(baseName(p))}</span>
+        <button class="x" data-rm="${i}" aria-label="Remove ${esc(baseName(p))}">×</button></li>`
+    )
     .join("");
-  $$("#batchInputs [data-rm]").forEach((b) => (b.onclick = () => {
-    B.inputs.splice(+b.dataset.rm, 1);
-    renderBatch();
-  }));
+  $("#batchDocHint").textContent = !B.inputs.length
+    ? "No documents yet."
+    : B.inputs.length > 1
+      ? `${B.inputs.length} documents. Click one to see it with the fields on it.`
+      : "";
   $("#csvInfo").textContent = B.headers.length ? `${B.rows.length} rows · columns: ${B.headers.join(", ")}` : "";
   $("#btnCsvClear").classList.toggle("hidden", !B.headers.length);
 }
@@ -926,18 +967,27 @@ function renderBatchSig() {
     B.captured[s.kind] = { dataUrl: s.dataUrl, id: s.id };
     renderBatch();
   }));
-  const needs = (kind) => !!B.tpl?.fields.some((f) => f.kind === kind);
+  const needs = (kind) => !!B.doc?.fields.some((f) => f.kind === kind);
   $("#btnBatchPickInitials").classList.toggle("hidden", !needs("initials"));
-  const ready = ["signature", "initials"].filter((k) => B.captured[k]).map((k) => `${KIND_LABEL[k]} ready`);
-  $("#batchSigInfo").textContent = ready.length ? ready.join(" · ") : "Choose a signature for the signature fields.";
+  const ready = ["signature", "initials"].filter((k) => B.captured[k]);
+  const info = $("#batchSigInfo");
+  info.innerHTML = ready.length
+    ? ready
+        .map(
+          (k) => `<span class="row gap"><img src="${B.captured[k].dataUrl}" alt="" style="height:28px;max-width:120px;object-fit:contain">
+            <span class="badge def">${KIND_LABEL[k]} ready</span><button type="button" class="chip" data-bunsign="${k}">Remove</button></span>`
+        )
+        .join("")
+    : "Choose a signature for the signature fields.";
+  $$("[data-bunsign]", info).forEach((b) => (b.onclick = () => unsignBatch(b.dataset.bunsign)));
 }
 
 function renderBatchInspector() {
   const box = $("#bInspector");
-  const f = B.tpl?.fields.find((x) => x.id === B.selBatch);
+  const f = B.doc?.fields.find((x) => x.id === B.selBatch);
   if (!f) {
     box.className = "inspector muted";
-    box.textContent = "Click a field on the template to edit it.";
+    box.textContent = "Click a field on the page to edit it.";
     return;
   }
   box.className = "inspector";
@@ -953,6 +1003,7 @@ function renderBatchInspector() {
     ${f.kind === "checkbox"
       ? `<label class="check"><input type="checkbox" id="bDefChk" ${f.defaultValue === "checked" ? "checked" : ""}> Checked by default</label>`
       : ""}
+    ${B.captured[f.kind] ? `<button id="bUnsign" class="btn ghost">Remove ${f.kind}</button>` : ""}
     <button id="bDelete" class="btn ghost">Delete field</button>`;
   const update = (change) => {
     change();
@@ -962,25 +1013,55 @@ function renderBatchInspector() {
   $("#bDef")?.addEventListener("change", (e) => update(() => (f.defaultValue = e.target.value || null)));
   $("#bCsv")?.addEventListener("change", (e) => update(() => (f.dataKey = e.target.value || null)));
   $("#bDefChk")?.addEventListener("change", (e) => update(() => (f.defaultValue = e.target.checked ? "checked" : null)));
+  $("#bUnsign")?.addEventListener("click", () => unsignBatch(f.kind));
   $("#bDelete").onclick = () => batchViewer.removeSelected();
 }
 
-async function setBatchTemplate(doc) {
-  B.tpl = doc;
+// The fields belong to the whole batch, not to the document on screen, so they
+// carry over when another document is shown.
+async function showBatchDoc(path) {
+  const ticket = ++B.ticket;
+  let doc = null;
+  if (path) {
+    try {
+      doc = await openPdf(path);
+    } catch (err) {
+      setStatus(`Could not open ${baseName(path)}: ${err}`, true);
+    }
+  }
+  if (ticket !== B.ticket) return;
+  // A file that will not open leaves the current one on screen.
+  if (path && !doc && B.inputs.includes(B.doc?.path)) return;
+  if (B.doc) B.layout = { fields: B.doc.fields, values: B.doc.values };
+  B.doc = doc && Object.assign(doc, B.layout);
   B.selBatch = null;
-  await batchViewer.load(doc);
+  await batchViewer.load(B.doc);
   renderBatch();
 }
 
+async function addBatchInputs(paths) {
+  B.inputs = [...new Set([...B.inputs, ...paths])];
+  renderBatch();
+  // Show the first one that opens, so there is a page to place fields on.
+  for (let i = 0; i < B.inputs.length && !B.doc; i++) await showBatchDoc(B.inputs[i]);
+}
+
+async function removeBatchInput(i) {
+  const [gone] = B.inputs.splice(i, 1);
+  renderBatch();
+  if (B.doc?.path === gone) await showBatchDoc(B.inputs[Math.min(i, B.inputs.length - 1)]);
+}
+
 async function runBatch() {
-  if (!B.tpl) return setStatus("Choose a template PDF first.", true);
   if (!B.inputs.length) return setStatus("Add documents to sign.", true);
-  const sigFields = B.tpl.fields.filter((f) => f.kind === "signature" || f.kind === "initials");
-  if (sigFields.some((f) => !B.captured[f.kind])) return setStatus("Choose a signature for the batch first.", true);
-  if (!B.tpl.fields.length && !batchDigital.chosen()) return setStatus("Place at least one field on the template.", true);
+  if (!B.doc) return setStatus("None of these documents could be opened.", true);
+  const fields = B.doc.fields;
+  const sigFields = fields.filter((f) => f.kind === "signature" || f.kind === "initials");
+  if (sigFields.some((f) => !B.captured[f.kind])) return setStatus("Choose a signature first.", true);
+  if (!fields.length && !batchDigital.chosen()) return setStatus("Place at least one field on the page.", true);
   if (batchDigital.problem()) return setStatus(batchDigital.problem(), true);
   B.signer = $("#batchSigner").value.trim() || "Signer 1";
-  for (const f of B.tpl.fields) {
+  for (const f of fields) {
     const where = `${KIND_LABEL[f.kind]} on page ${f.page + 1}`;
     if (f.dataKey && B.rows.length && !B.headers.includes(f.dataKey)) {
       return setStatus(`${where} uses the column “${f.dataKey}”, which this CSV does not have.`, true);
@@ -998,14 +1079,14 @@ async function runBatch() {
 
   // Base values: signature images and checkbox states, shared by every job.
   const base = {};
-  for (const f of B.tpl.fields) {
+  for (const f of fields) {
     if ((f.kind === "signature" || f.kind === "initials") && B.captured[f.kind]) {
       base[f.id] = { type: "image", data: B.captured[f.kind].dataUrl };
     } else if (f.kind === "checkbox") {
       base[f.id] = { type: "checkbox", checked: f.defaultValue === "checked" };
     }
   }
-  const template = B.tpl.fields.map((f) => ({
+  const template = fields.map((f) => ({
     ...f,
     signer: B.signer,
     defaultValue: f.kind === "date" ? textDefault(f) : f.defaultValue,
@@ -1038,7 +1119,7 @@ async function runBatch() {
     });
     renderResults($("#batchResults"), results);
     const ok = results.filter((r) => r.output).length;
-    setStatus(`Batch finished: ${ok} of ${results.length} signed.`);
+    setStatus(`Signed ${ok} of ${results.length} documents.`);
     await loadLibrary();
   } catch (err) {
     setStatus(String(err), true);
@@ -1398,32 +1479,56 @@ async function saveFromCreator() {
 // ---------------------------------------------------------------- templates
 async function loadTemplateNames() {
   const names = await invoke("tpl_list");
-  const opts = names.length ? names.map((n) => `<option>${esc(n)}</option>`).join("") : "<option value=''>No templates</option>";
-  $("#tplSelect").innerHTML = opts;
-  $("#batchTplSelect").innerHTML = opts;
+  const rows = names.length
+    ? names
+        .map(
+          (n) => `<li class="tpl"><button type="button" class="apply" data-apply="${esc(n)}" title="Put these fields on the document">${esc(n)}</button>
+            <button type="button" class="x" data-del="${esc(n)}" aria-label="Delete template ${esc(n)}">×</button></li>`
+        )
+        .join("")
+    : `<li class="none muted">No saved templates yet.</li>`;
+  $("#tplList").innerHTML = rows;
+  $("#batchTplList").innerHTML = rows;
 }
 
-async function saveTemplate(name, doc) {
+// Resolves to the typed name, or to "" when the dialog is cancelled.
+function askTemplateName(suggested) {
+  const box = $("#tplDialog");
+  const input = $("#tplName");
+  input.value = suggested;
+  box.returnValue = "";
+  box.showModal();
+  input.select();
+  return new Promise((resolve) => box.addEventListener("close", () => resolve(box.returnValue === "ok" ? input.value.trim() : ""), { once: true }));
+}
+
+async function saveTemplate(doc) {
   if (!doc?.fields.length) return setStatus("Place fields on a document first.", true);
-  const clean = name.trim();
-  if (!clean) return setStatus("Name the template.", true);
+  const clean = await askTemplateName(stem(doc.name));
+  if (!clean) return;
   try {
     const existing = await invoke("tpl_list");
     if (existing.includes(clean) && !(await confirm(`Replace the template “${clean}”?`))) return;
     await invoke("tpl_save", { name: clean, json: JSON.stringify({ name: clean, fields: doc.fields }) });
     await loadTemplateNames();
-    for (const sel of [$("#tplSelect"), $("#batchTplSelect")]) if ([...sel.options].some((o) => o.value === clean)) sel.value = clean;
     setStatus(`Template “${clean}” saved.`);
   } catch (err) {
     setStatus(String(err), true);
   }
 }
 
+async function deleteTemplate(name) {
+  if (!(await confirm(`Delete the template “${name}”?`))) return;
+  await invoke("tpl_delete", { name });
+  await loadTemplateNames();
+  setStatus(`Template “${name}” deleted.`);
+}
+
 // Applies a saved layout to a document. Field ids are regenerated so they stay unique.
 // Returns null when nothing was applied.
 async function applyTemplate(name, doc) {
-  if (!doc) return setStatus("Open a document first.", true), null;
-  if (!name) return setStatus("No template selected.", true), null;
+  if (!doc) return setStatus("Add a document first, then pick the template.", true), null;
+  if (doc.fields.length && !(await confirm(`Replace the fields you have placed with the template “${name}”?`))) return null;
   const json = JSON.parse(await invoke("tpl_load", { name }));
   const fields = json.fields.filter((f) => f.page < doc.pages).map((f) => ({ ...f, id: newId() }));
   doc.fields = fields;
@@ -1484,7 +1589,10 @@ function sealCard(r) {
 
 async function verifyPick() {
   const path = await openDialog({ multiple: false, filters: [{ name: "PDF", extensions: ["pdf"] }] });
-  if (!path) return;
+  if (path) await verifyFile(path);
+}
+
+async function verifyFile(path) {
   const box = $("#verifyResult");
   try {
     const r = await invoke("verify_pdf", { pdfPath: path });
@@ -1501,33 +1609,24 @@ async function verifyPick() {
 }
 
 // ---------------------------------------------------------------- wiring
-async function setMode(mode) {
+function setMode(mode) {
   const previous = S.mode;
-  const extra = S.docs.length - 1;
-  if (mode === "single" && extra > 0) {
-    const ok = await confirm(`Single mode keeps only the open document. Remove the other ${extra} and their fields?`);
-    if (!ok) return;
-  }
   S.mode = mode;
   $$(".tab[data-mode]").forEach((t) => {
     const on = t.dataset.mode === mode;
     t.classList.toggle("active", on);
     t.setAttribute("aria-selected", String(on));
   });
-  $("#view-sign").classList.toggle("hidden", !(mode === "single" || mode === "multiple"));
+  $("#view-sign").classList.toggle("hidden", mode !== "sign");
   $("#view-batch").classList.toggle("hidden", mode !== "batch");
   $("#view-signatures").classList.toggle("hidden", mode !== "signatures");
   $("#view-verify").classList.toggle("hidden", mode !== "verify");
-  if (mode === "single" && S.docs.length > 1) {
-    S.docs = [curDoc() || S.docs[0]];
-    S.active = 0;
-    setActiveDoc(0);
-  }
   if (mode === "signatures") renderSignatures();
   if (previous !== mode && mode === "batch") renderBatch();
 }
 
 $$(".tab[data-mode]").forEach((t) => (t.onclick = () => setMode(t.dataset.mode)));
+$$("[data-goto]").forEach((b) => (b.onclick = () => setMode(b.dataset.goto)));
 
 // About window. Licence texts are built into the app and loaded when opened.
 const about = $("#aboutDialog");
@@ -1551,7 +1650,7 @@ $$("[data-license]", about).forEach((d) => {
 
 // Sign workspace
 $("#btnAddFiles").onclick = async () => {
-  const picked = await openDialog({ multiple: S.mode !== "single", filters: [{ name: "PDF", extensions: ["pdf"] }] });
+  const picked = await openDialog({ multiple: true, filters: [{ name: "PDF", extensions: ["pdf"] }] });
   if (picked) await addDocs(Array.isArray(picked) ? picked : [picked]);
 };
 $("#btnAddFolder").onclick = async () => {
@@ -1560,7 +1659,7 @@ $("#btnAddFolder").onclick = async () => {
   setStatus("Reading folder…");
   const paths = await invoke("list_pdfs", { folder });
   if (!paths.length) return setStatus("No PDFs in that folder.", true);
-  await addDocs(S.mode === "single" ? paths.slice(0, 1) : paths);
+  await addDocs(paths);
 };
 $("#docList").onclick = (e) => {
   const rm = e.target.closest("[data-rm]");
@@ -1578,7 +1677,7 @@ $$("#view-sign .tool").forEach((b) => (b.onclick = () => {
   renderToolButtons();
 }));
 $$("#view-batch .tool").forEach((b) => (b.onclick = () => {
-  if (!B.tpl) return setStatus("Choose a template PDF first.", true);
+  if (!B.doc) return setStatus("Add a document first.", true);
   batchViewer.setTool(batchViewer.tool === b.dataset.tool ? null : b.dataset.tool);
   renderToolButtons();
 }));
@@ -1619,39 +1718,41 @@ $("#signerName").onchange = (e) => {
   renderSign();
 };
 $("#btnFinish").onclick = finishSign;
-$("#btnTplSave").onclick = () => saveTemplate($("#tplName").value, curDoc());
-$("#btnTplLoad").onclick = async () => {
-  try {
-    const doc = curDoc();
-    const message = await applyTemplate($("#tplSelect").value, doc);
-    if (!message) return;
-    // A template can name signers this session does not have yet.
-    for (const f of doc.fields) if (!S.signers.includes(f.signer)) S.signers.push(f.signer);
-    if (doc.fields.length && !doc.fields.some((f) => f.signer === S.signer)) S.signer = doc.fields[0].signer;
-    S.selSign = null;
-    await signViewer.load(doc);
-    renderSign();
-    setStatus(message);
-  } catch (err) {
-    setStatus(String(err), true);
-  }
-};
+$("#btnTplSave").onclick = () => saveTemplate(curDoc());
+
+// A click on a template name applies it; the cross deletes it.
+function wireTemplates(list, apply) {
+  list.onclick = async (e) => {
+    const del = e.target.closest("[data-del]");
+    const use = e.target.closest("[data-apply]");
+    try {
+      if (del) await deleteTemplate(del.dataset.del);
+      else if (use) await apply(use.dataset.apply);
+    } catch (err) {
+      setStatus(String(err), true);
+    }
+  };
+}
+wireTemplates($("#tplList"), async (name) => {
+  const doc = curDoc();
+  const message = await applyTemplate(name, doc);
+  if (!message) return;
+  // A template can name signers this session does not have yet.
+  for (const f of doc.fields) if (!S.signers.includes(f.signer)) S.signers.push(f.signer);
+  if (doc.fields.length && !doc.fields.some((f) => f.signer === S.signer)) S.signer = doc.fields[0].signer;
+  S.selSign = null;
+  await signViewer.load(doc);
+  renderSign();
+  setStatus(message);
+});
 
 // Batch workspace
-$("#btnBatchTemplate").onclick = async () => {
-  const path = await openDialog({ multiple: false, filters: [{ name: "PDF", extensions: ["pdf"] }] });
-  if (!path) return;
-  try {
-    await setBatchTemplate(await openPdf(path));
-    setStatus("Template loaded. Place the fields on it.");
-  } catch (err) {
-    setStatus(`Could not open ${baseName(path)}: ${err}`, true);
-  }
+$("#batchInputs").onclick = (e) => {
+  const rm = e.target.closest("[data-rm]");
+  if (rm) return removeBatchInput(+rm.dataset.rm);
+  const li = e.target.closest("li[data-i]");
+  if (li) showBatchDoc(B.inputs[+li.dataset.i]);
 };
-function addBatchInputs(paths) {
-  B.inputs = [...new Set([...B.inputs, ...paths])];
-  renderBatch();
-}
 $("#btnCsvClear").onclick = () => {
   B.rows = [];
   B.headers = [];
@@ -1672,7 +1773,9 @@ $("#btnBatchFolder").onclick = async () => {
 };
 $("#btnCsv").onclick = async () => {
   const path = await openDialog({ multiple: false, filters: [{ name: "CSV", extensions: ["csv"] }] });
-  if (!path) return;
+  if (path) await loadCsv(path);
+};
+async function loadCsv(path) {
   try {
     const data = await invoke("read_csv", { path });
     B.headers = data.headers;
@@ -1682,7 +1785,7 @@ $("#btnCsv").onclick = async () => {
   } catch (err) {
     setStatus(String(err), true);
   }
-};
+}
 $("#btnBatchOut").onclick = async () => {
   B.outDir = (await pickFolder()) || B.outDir;
   $("#batchOut").value = B.outDir || "";
@@ -1695,19 +1798,15 @@ const pickForBatch = (kind) =>
 $("#btnBatchPick").onclick = () => pickForBatch("signature");
 $("#btnBatchPickInitials").onclick = () => pickForBatch("initials");
 $("#btnBatchRun").onclick = runBatch;
-$("#btnBatchTplSave").onclick = () => saveTemplate($("#batchTplName").value, B.tpl);
-$("#btnBatchTplLoad").onclick = async () => {
-  try {
-    const message = await applyTemplate($("#batchTplSelect").value, B.tpl);
-    if (!message) return;
-    B.selBatch = null;
-    await batchViewer.load(B.tpl);
-    renderBatch();
-    setStatus(message);
-  } catch (err) {
-    setStatus(String(err), true);
-  }
-};
+$("#btnBatchTplSave").onclick = () => saveTemplate(B.doc);
+wireTemplates($("#batchTplList"), async (name) => {
+  const message = await applyTemplate(name, B.doc);
+  if (!message) return;
+  B.selBatch = null;
+  await batchViewer.load(B.doc);
+  renderBatch();
+  setStatus(message);
+});
 
 // Picker dialog
 $$("[data-ptab]").forEach((b) => (b.onclick = (e) => {
@@ -1730,7 +1829,9 @@ $("#pickUse").onclick = (e) => {
 $("#btnSaveDrawn").onclick = saveFromCreator;
 $("#btnUpload").onclick = async () => {
   const path = await openDialog({ multiple: false, filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg"] }] });
-  if (!path) return;
+  if (path) await uploadSignature(path);
+};
+async function uploadSignature(path) {
   try {
     await invoke("sig_upload", { path, name: stem(path), kind: $("#newSigKind").value, removeWhite: $("#uploadWhite").checked });
     await loadLibrary();
@@ -1738,20 +1839,71 @@ $("#btnUpload").onclick = async () => {
   } catch (err) {
     setStatus(String(err), true);
   }
-};
+}
 $("#btnVerifyPick").onclick = verifyPick;
+
+$$(".tool-done").forEach((b) => (b.onclick = stopPlacing));
 
 // Keyboard: Delete removes the selected field, Escape leaves the placement tool.
 document.addEventListener("keydown", (e) => {
-  if ($("dialog[open]") || e.target.closest("input, textarea, select")) return;
+  if ($("dialog[open]")) return;
+  if (e.key === "Escape") return stopPlacing();
+  if (e.target.closest("input, textarea, select")) return;
   if (e.key === "Delete" || e.key === "Backspace") {
     if (S.mode === "batch") batchViewer.removeSelected();
-    else if (S.mode === "single" || S.mode === "multiple") signViewer.removeSelected();
+    else if (S.mode === "sign") signViewer.removeSelected();
   }
-  if (e.key === "Escape") {
-    signViewer.setTool(null);
-    batchViewer.setTool(null);
-    renderToolButtons();
+});
+
+// ---------------------------------------------------------------- drag and drop
+// What a drop does depends on the screen it lands on.
+const DROP_HINT = {
+  sign: "Drop PDFs or a folder to sign them",
+  batch: "Drop PDFs, a folder or a CSV spreadsheet",
+  signatures: "Drop a PNG or JPEG image to save it as a signature",
+  verify: "Drop a signed PDF to check it",
+};
+const hasExt = (path, ...exts) => exts.includes(path.split(".").pop().toLowerCase());
+
+async function handleDrop(dropped) {
+  const mode = S.mode;
+  const paths = await invoke("expand_dropped", { paths: dropped });
+  const pdfs = paths.filter((p) => hasExt(p, "pdf"));
+  const csvs = paths.filter((p) => hasExt(p, "csv"));
+  const images = paths.filter((p) => hasExt(p, "png", "jpg", "jpeg"));
+  if (mode === "sign") {
+    if (pdfs.length) return addDocs(pdfs);
+    return setStatus(csvs.length ? "Spreadsheets are used on the Bulk sign screen." : "Drop PDF files or a folder of PDFs here.", true);
+  }
+  if (mode === "batch") {
+    if (!pdfs.length && !csvs.length) return setStatus("Drop PDF files, a folder of PDFs or a CSV spreadsheet here.", true);
+    if (pdfs.length) await addBatchInputs(pdfs);
+    if (csvs.length) await loadCsv(csvs[0]);
+    return;
+  }
+  if (mode === "signatures") {
+    if (!images.length) return setStatus("Drop a PNG or JPEG image here.", true);
+    for (const p of images) await uploadSignature(p);
+    return;
+  }
+  if (!pdfs.length) return setStatus("Drop a signed PDF here.", true);
+  await verifyFile(pdfs[0]);
+}
+
+T?.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
+  if (payload.type === "over") return;
+  const overlay = $("#dropOverlay");
+  const busy = !!$("dialog[open]"); // a dialog is waiting for an answer
+  if (payload.type === "enter") {
+    // Dragged text or page content carries no paths.
+    if (busy || !payload.paths.length) return;
+    $("#dropText").textContent = DROP_HINT[S.mode];
+    overlay.classList.remove("hidden");
+    return;
+  }
+  overlay.classList.add("hidden");
+  if (payload.type === "drop" && !busy && payload.paths.length) {
+    handleDrop(payload.paths).catch((err) => setStatus(String(err), true));
   }
 });
 

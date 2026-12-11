@@ -131,6 +131,21 @@ pub fn list_pdfs(folder: String) -> CmdResult<Vec<String>> {
     Ok(out)
 }
 
+/// Turns what was dropped on the window into files: a folder becomes the PDFs
+/// directly inside it, anything else is passed through for the UI to sort by type.
+#[tauri::command]
+pub fn expand_dropped(paths: Vec<String>) -> CmdResult<Vec<String>> {
+    let mut out = Vec::new();
+    for path in paths {
+        if std::path::Path::new(&path).is_dir() {
+            out.extend(list_pdfs(path)?);
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CsvData {
@@ -492,4 +507,25 @@ pub fn text_signature(text: String) -> CmdResult<String> {
     use base64::Engine as _;
     let png = signy_core::font::render_text_png(&text, 120.0).map_err(|e| e.to_string())?;
     Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_folders_become_their_pdfs_and_files_pass_through() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["b.PDF", "a.pdf", "notes.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("nested.pdf")).unwrap();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let csv = "C:/somewhere/names.csv".to_string();
+
+        let got = expand_dropped(vec![folder, csv.clone()]).unwrap();
+
+        let names: Vec<_> = got.iter().map(|p| std::path::Path::new(p).file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(names, ["a.pdf", "b.PDF", "names.csv"]);
+    }
 }

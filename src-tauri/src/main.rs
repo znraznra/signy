@@ -40,6 +40,7 @@ fn main() {
             commands::tpl_delete,
             commands::read_pdf,
             commands::list_pdfs,
+            commands::expand_dropped,
             commands::read_csv,
             commands::reveal_path,
             commands::cert_list,
