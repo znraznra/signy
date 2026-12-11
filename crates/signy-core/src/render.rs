@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 /// Geometry of a page as the viewer shows it.
 #[derive(Debug, Clone, Copy)]
 pub struct PageGeom {
-    /// MediaBox origin and size in user space.
+    /// Origin and size of the visible box in user space.
     pub x0: f64,
     pub y0: f64,
     pub w: f64,
@@ -71,20 +71,26 @@ fn number(obj: &Object) -> Option<f64> {
     }
 }
 
-/// Reads MediaBox and Rotate for a page, following the page tree for inherited values.
+/// Reads an inherited page box as [x0, y0, x1, y1] with ordered corners.
+fn page_box(doc: &Document, page: ObjectId, key: &[u8]) -> Option<[f64; 4]> {
+    let resolve = |o| doc.dereference(o).ok().map(|(_, o)| o);
+    let arr = resolve(inherited(doc, page, key)?)?.as_array().ok()?;
+    let v: Vec<f64> = arr.iter().filter_map(|o| resolve(o).and_then(number)).collect();
+    (v.len() == 4).then(|| [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])])
+}
+
+/// Reads the visible box and Rotate for a page, following the page tree for inherited values.
+/// Viewers show the CropBox clipped to the MediaBox, so fields are placed against that.
 pub fn page_geometry(doc: &Document, page: ObjectId) -> Result<PageGeom, SignyError> {
-    let mut mb = [0.0, 0.0, 612.0, 792.0];
-    if let Some(Object::Array(arr)) = inherited(doc, page, b"MediaBox") {
-        let vals: Vec<f64> = arr.iter().filter_map(number).collect();
-        if vals.len() == 4 {
-            mb = [vals[0], vals[1], vals[2], vals[3]];
-        }
-    }
+    let media = page_box(doc, page, b"MediaBox").unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let visible = page_box(doc, page, b"CropBox")
+        .map(|c| [c[0].max(media[0]), c[1].max(media[1]), c[2].min(media[2]), c[3].min(media[3])])
+        .filter(|c| c[2] > c[0] && c[3] > c[1])
+        .unwrap_or(media);
     let rotate = inherited(doc, page, b"Rotate").and_then(number).unwrap_or(0.0) as i64;
     let rotate = rotate.rem_euclid(360) / 90 * 90;
-    let (x0, y0) = (mb[0].min(mb[2]), mb[1].min(mb[3]));
-    let w = (mb[2] - mb[0]).abs();
-    let h = (mb[3] - mb[1]).abs();
+    let (x0, y0) = (visible[0], visible[1]);
+    let (w, h) = (visible[2] - visible[0], visible[3] - visible[1]);
     if w <= 0.0 || h <= 0.0 {
         return Err(SignyError::Pdf("page has an empty MediaBox".into()));
     }

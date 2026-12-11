@@ -69,7 +69,10 @@ impl Library {
     fn read_index(&self) -> Result<Index, String> {
         match std::fs::read(self.index_path()) {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("signature index is damaged: {e}")),
-            Err(_) => Ok(Index::default()),
+            // Only a missing file means an empty library. Anything else must not
+            // be overwritten by the next save.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Index::default()),
+            Err(e) => Err(format!("cannot read the signature index: {e}")),
         }
     }
 
@@ -184,11 +187,15 @@ impl Library {
     // ----- templates -----
 
     fn template_path(&self, name: &str) -> Result<PathBuf, String> {
+        // Keep the name as typed, in any script. Replace only what Windows cannot store.
         let slug: String = name
+            .trim()
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .take(80)
+            .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
             .collect();
-        if slug.trim_matches('_').is_empty() {
+        let slug = slug.trim_end_matches(['.', ' ']);
+        if slug.trim_matches(['_', '.', ' ']).is_empty() {
             return Err("template name is empty".into());
         }
         Ok(self.root.join("templates").join(format!("{slug}.json")))
@@ -231,6 +238,8 @@ impl Library {
                 let bytes = hex::decode(text.trim()).map_err(|_| "sealing key file is damaged")?;
                 <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| "sealing key file is damaged")?
             }
+            // Replacing an unreadable key would orphan every seal made with it.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot read the sealing key: {e}")),
             Err(_) => {
                 let seed = signy_core::seal::generate_seed().map_err(|e| e.to_string())?;
                 std::fs::write(&path, hex::encode(seed)).map_err(|e| e.to_string())?;
@@ -368,6 +377,10 @@ mod tests {
         assert!(lib.add("  ", SigKind::Signature, "drawn", &stroke_png(50, 50), false).is_err());
         assert!(lib.save_template("x", "{not json").is_err());
         lib.save_template("Client NDA", r#"{"fields":[]}"#).unwrap();
-        assert_eq!(lib.list_templates().unwrap(), vec!["Client_NDA".to_string()]);
+        lib.save_template("契約書", r#"{"fields":[]}"#).unwrap();
+        lib.save_template("../escape", r#"{"fields":[]}"#).unwrap();
+        assert!(lib.save_template("..", r#"{"fields":[]}"#).is_err());
+        assert_eq!(lib.list_templates().unwrap(), vec![".._escape", "Client NDA", "契約書"]);
+        assert!(lib.load_template("契約書").is_ok());
     }
 }

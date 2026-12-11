@@ -16,6 +16,7 @@
       <button role="tab" data-mode="signatures" class="tab">Signatures</button>
       <button role="tab" data-mode="verify" class="tab">Verify</button>
     </nav>
+    <button type="button" id="btnAbout" class="tab" aria-haspopup="dialog">About</button>
     <div id="status" class="status" role="status" aria-live="polite"></div>
   </header>
 
@@ -75,6 +76,9 @@
         <select id="signerSelect" class="input"></select>
         <button id="btnAddSigner" class="btn ghost">Add</button>
       </div>
+      <label class="field-label">Name of this signer
+        <input id="signerName" class="input" maxlength="80" autocomplete="off">
+      </label>
       <h2>Selected field</h2>
       <div id="inspector" class="inspector muted">Click a field on the page to edit it.</div>
       <h2>Fill in for <span id="activeSignerName"></span></h2>
@@ -115,6 +119,7 @@
       <div class="row gap">
         <input id="csvPath" class="input" readonly placeholder="No CSV">
         <button id="btnCsv" class="btn ghost">Browse</button>
+        <button id="btnCsvClear" class="btn ghost hidden">Clear</button>
       </div>
       <p id="csvInfo" class="hint"></p>
       <h2>4. Output</h2>
@@ -157,6 +162,7 @@
       <div class="quick" id="batchQuick"></div>
       <div class="row gap">
         <button id="btnBatchPick" class="btn ghost">Choose signature…</button>
+        <button id="btnBatchPickInitials" class="btn ghost hidden">Choose initials…</button>
       </div>
       <p id="batchSigInfo" class="hint"></p>
       <h2>Selected field</h2>
@@ -214,7 +220,7 @@
         </div>
       </div>
       <h2>Library</h2>
-      <p class="hint">Signatures are used most often are listed first. Set a default per kind to pre-select it when signing.</p>
+      <p class="hint">The signatures you use most often are listed first. Set a default per kind to pre-select it when signing.</p>
       <div id="sigLibrary" class="cards"></div>
     </section>
   </main>
@@ -246,6 +252,69 @@
         <button type="button" id="pickUse" class="btn primary" disabled>Use this signature</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- About -->
+  <dialog id="aboutDialog" class="dialog about" aria-labelledby="aboutTitle">
+    <div class="dialog-body">
+      <header class="about-head">
+        <span class="logo" aria-hidden="true">S</span>
+        <div>
+          <h2 id="aboutTitle">Signy</h2>
+          <div class="muted">Version <span id="aboutVersion">…</span> · Alpha preview · by znraznra</div>
+        </div>
+      </header>
+      <div class="about-body" tabindex="0">
+        <p>Signy signs PDF documents on your own computer. Place signature, initials, date, text and checkbox
+          fields, sign one document, several or a whole batch, and check later that a signed file has not changed.</p>
+
+        <h3>Private by default</h3>
+        <p>Your documents, signatures and keys stay on this computer. Signy sends nothing over a network.</p>
+
+        <h3>Know the limits</h3>
+        <p>The seal shows that a PDF has not changed since Signy sealed it. It is <strong>not</strong> a qualified or
+          PAdES digital signature. Signing keys are stored unencrypted in your app data folder.</p>
+
+        <h3>Problems and ideas</h3>
+        <p>Report them on GitHub, at github.com/znraznra/signy/issues. Say which version you use and what you did.
+          Issues are public, so do not attach real documents, signatures or key files.</p>
+        <p class="about-links">
+          <button type="button" class="btn" data-page="issue">Report a problem</button>
+          <button type="button" class="btn ghost" data-page="source">Source code on GitHub</button>
+        </p>
+
+        <h3>Made with</h3>
+        <ul>
+          <li><strong>Rust</strong> for the PDF engine and the app itself</li>
+          <li><strong>Tauri 2</strong> with Microsoft Edge WebView2 for the window (Apache-2.0 or MIT)</li>
+          <li>Plain HTML, CSS and JavaScript for the interface</li>
+        </ul>
+
+        <h3>Attribution</h3>
+        <ul>
+          <li><strong>pdf.js</strong> by the Mozilla Foundation, shows the pages (Apache-2.0)</li>
+          <li><strong>Noto fonts</strong> by the Noto Project Authors: Sans, Arabic, Hebrew, Thai, Devanagari, SC, TC,
+            JP, KR, Symbols 2 and Emoji (SIL Open Font License 1.1)</li>
+          <li><strong>lopdf</strong> (MIT), reads and writes PDF files</li>
+          <li><strong>rustybuzz</strong> (MIT), <strong>ttf-parser</strong>, <strong>subsetter</strong> and
+            <strong>unicode-bidi</strong> (MIT or Apache-2.0), shape and embed text</li>
+          <li><strong>tiny-skia</strong> (BSD-3-Clause), draws typed signatures</li>
+          <li><strong>image</strong> (MIT or Apache-2.0), reads signature pictures</li>
+          <li><strong>ed25519-dalek</strong> (BSD-3-Clause) and <strong>sha2</strong> (MIT or Apache-2.0), seal documents</li>
+          <li>Other Rust libraries, each under its own licence</li>
+        </ul>
+
+        <h3>Credits and licence</h3>
+        <p>Created by <strong>znraznra</strong>. Copyright © 2026 znraznra and Signy contributors.
+          Signy is free software under the GNU General Public License, version 3 or later. It comes with no warranty.</p>
+        <details data-license="gpl"><summary>GNU General Public License v3</summary><pre></pre></details>
+        <details data-license="ofl"><summary>SIL Open Font License 1.1 (Noto fonts)</summary><pre></pre></details>
+        <details data-license="pdfjs"><summary>Apache License 2.0 (pdf.js)</summary><pre></pre></details>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="aboutClose" class="btn primary">Close</button>
+      </div>
+    </div>
   </dialog>
 
   <script type="module" src="app.js"></script>

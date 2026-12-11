@@ -145,8 +145,13 @@ pub fn read_csv(path: String) -> CmdResult<CsvData> {
 
 #[tauri::command]
 pub fn reveal_path(path: String) -> CmdResult<()> {
-    std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path))
+    let mut explorer = std::process::Command::new("explorer");
+    // Explorer parses its own command line: only the path may be quoted, not the whole argument.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(&mut explorer, format!("/select,\"{path}\""));
+    #[cfg(not(windows))]
+    explorer.arg(&path);
+    explorer
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -160,6 +165,9 @@ pub struct DocJob {
     pub input: String,
     pub fields: Vec<Field>,
     pub values: Values,
+    /// Library signatures used on this document, counted when it is signed.
+    #[serde(default)]
+    pub signature_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -169,9 +177,6 @@ pub struct SignDocsRequest {
     pub signers: Vec<String>,
     pub output_dir: String,
     pub append_certificate: bool,
-    /// Library signatures used in this session, counted once per successful document.
-    #[serde(default)]
-    pub signature_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -242,24 +247,28 @@ fn run_one(
     std::fs::write(&out, &signed.pdf).map_err(|e| format!("cannot write output: {e}"))?;
     let seal_path = PathBuf::from(format!("{}.seal.json", out.to_string_lossy()));
     let json = serde_json::to_vec_pretty(&signed.seal).map_err(|e| e.to_string())?;
-    std::fs::write(&seal_path, json).map_err(|e| format!("cannot write seal: {e}"))?;
+    if let Err(e) = std::fs::write(&seal_path, json) {
+        let _ = std::fs::remove_file(&out); // never leave a signed PDF without its seal
+        return Err(format!("cannot write seal: {e}"));
+    }
     Ok((out, seal_path))
 }
 
+/// Input path, fields, values and the library signatures used.
+type Job = (String, Vec<Field>, Values, Vec<String>);
+
 fn run_jobs(
     app: &AppHandle,
-    jobs: Vec<(String, Vec<Field>, Values)>,
+    jobs: Vec<Job>,
     signers: Vec<String>,
     output_dir: String,
     append_certificate: bool,
-    signature_ids: Vec<String>,
 ) -> CmdResult<Vec<JobResult>> {
     let key = app.state::<AppState>().library.lock().map_err(|_| "library is busy")?.sealing_key()?;
-    let lib_dir = output_dir.clone();
-    std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
     let total = jobs.len();
     let mut results = Vec::with_capacity(total);
-    for (i, (input, fields, values)) in jobs.into_iter().enumerate() {
+    for (i, (input, fields, values, signature_ids)) in jobs.into_iter().enumerate() {
         let _ = app.emit("sign-progress", Progress { done: i, total, current: input.clone() });
         let outcome = run_one(&input, &fields, &values, &signers, Path::new(&output_dir), append_certificate, &key);
         match outcome {
@@ -289,33 +298,29 @@ pub async fn sign_documents(app: AppHandle, req: SignDocsRequest) -> CmdResult<V
     if req.documents.is_empty() {
         return Err("add at least one document".into());
     }
-    let jobs = req.documents.into_iter().map(|d| (d.input, d.fields, d.values)).collect();
+    let jobs = req.documents.into_iter().map(|d| (d.input, d.fields, d.values, d.signature_ids)).collect();
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        run_jobs(&app2, jobs, req.signers, req.output_dir, req.append_certificate, req.signature_ids)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || run_jobs(&app2, jobs, req.signers, req.output_dir, req.append_certificate))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Batch: one template applied to many documents, optionally with one CSV row per document.
 #[tauri::command]
 pub async fn batch_sign(app: AppHandle, req: BatchRequest) -> CmdResult<Vec<JobResult>> {
     let plan = batch::plan(req.inputs.len(), req.rows.len()).map_err(|e| e.to_string())?;
-    let jobs: Vec<(String, Vec<Field>, Values)> = plan
+    let jobs: Vec<Job> = plan
         .iter()
         .map(|j| {
             let row = j.row.and_then(|r| req.rows.get(r));
             let values = batch::values_for_job(&req.template, &req.base, row);
-            (req.inputs[j.input].clone(), req.template.clone(), values)
+            (req.inputs[j.input].clone(), req.template.clone(), values, req.signature_ids.clone())
         })
         .collect();
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        run_jobs(&app2, jobs, req.signers, req.output_dir, req.append_certificate, req.signature_ids)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || run_jobs(&app2, jobs, req.signers, req.output_dir, req.append_certificate))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // ---------- verification ----------
@@ -353,6 +358,31 @@ pub fn verify_pdf(state: State<'_, AppState>, pdf_path: String) -> CmdResult<Ver
 #[tauri::command]
 pub fn seal_public_key(state: State<'_, AppState>) -> CmdResult<String> {
     Ok(hex::encode(lock(&state)?.sealing_key()?.verifying_key().to_bytes()))
+}
+
+const REPOSITORY: &str = "https://github.com/znraznra/signy";
+
+/// Opens one of the project's own pages in the default browser. The UI names a
+/// page, never a URL, so nothing else can be launched through this.
+#[tauri::command]
+pub fn open_project_page(page: String) -> CmdResult<()> {
+    let url = match page.as_str() {
+        "source" => REPOSITORY.to_string(),
+        "issue" => format!("{REPOSITORY}/issues/new"),
+        _ => return Err("unknown page".into()),
+    };
+    std::process::Command::new("explorer").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Full licence texts for the About window, built into the program.
+#[tauri::command]
+pub fn license_text(which: String) -> CmdResult<&'static str> {
+    match which.as_str() {
+        "gpl" => Ok(include_str!("../../LICENSE")),
+        "ofl" => Ok(include_str!("../../crates/signy-core/assets/fonts/OFL.txt")),
+        "pdfjs" => Ok(include_str!("../../ui/vendor/PDFJS-LICENSE.txt")),
+        _ => Err("unknown licence".into()),
+    }
 }
 
 pub fn data_dir(app: &AppHandle) -> CmdResult<PathBuf> {

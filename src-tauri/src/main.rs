@@ -39,6 +39,8 @@ fn main() {
             commands::seal_public_key,
             commands::text_check,
             commands::text_signature,
+            commands::license_text,
+            commands::open_project_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Signy");

@@ -149,6 +149,6 @@ cargo tauri build
 
 ## License
 
-Copyright (C) the Signy contributors.
+Copyright (C) 2026 znraznra and the Signy contributors. Report problems at <https://github.com/znraznra/signy/issues>.
 
 Signy is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. Signy is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY. See [LICENSE](LICENSE) for the full text.

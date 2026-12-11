@@ -71,6 +71,16 @@ fn sample_values() -> Values {
 }
 
 #[test]
+fn fields_are_placed_against_the_crop_box() {
+    let mut doc = Document::load_mem(&test_pdf(1, None)).unwrap();
+    let page = doc.get_pages()[&1];
+    let crop = vec![100.into(), 200.into(), 500.into(), 700.into()];
+    doc.get_dictionary_mut(page).unwrap().set("CropBox", lopdf::Object::Array(crop));
+    let geom = signy_core::render::page_geometry(&doc, page).unwrap();
+    assert_eq!((geom.x0, geom.y0, geom.w, geom.h), (100.0, 200.0, 400.0, 500.0));
+}
+
+#[test]
 fn signs_document_and_seal_verifies() {
     let pdf = test_pdf(2, None);
     let fields = sample_fields();

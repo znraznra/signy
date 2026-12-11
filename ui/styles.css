@@ -87,7 +87,7 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
 }
 .toolbar .group { display: flex; gap: 6px; align-items: center; }
 .viewer {
-  flex: 1; overflow: auto; padding: 18px; background: #d7dde7; display: flex; flex-direction: column; align-items: center; gap: 16px;
+  flex: 1; overflow: auto; padding: 18px; background: #d7dde7; display: flex; flex-direction: column; align-items: safe center; gap: 16px;
 }
 .empty { margin-top: 80px; color: var(--muted); }
 .page { position: relative; background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,.18); flex: none; }
@@ -107,6 +107,24 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
   border: 1.5px solid var(--c, #2f6fb3); border-radius: 2px; cursor: nwse-resize;
 }
 .field.filled::before { content: "✓"; margin-right: 3px; font-weight: 700; }
+
+/* A filled field shows its value as it will be stamped. The label moves above the box. */
+.field.previewing { overflow: visible; padding: 0; background: color-mix(in srgb, var(--c, #2f6fb3) 5%, transparent); }
+.field.previewing::before { content: none; }
+.field.previewing .tag {
+  display: none; position: absolute; left: -1px; bottom: calc(100% + 5px); padding: 1px 5px; border-radius: 3px;
+  background: var(--c, #2f6fb3); color: #fff; pointer-events: none;
+}
+.field.previewing:hover .tag, .field.previewing.selected .tag { display: block; }
+.stamp { pointer-events: none; color: #000; }
+.stamp-image { position: absolute; inset: calc(2px * var(--z)); width: calc(100% - 4px * var(--z)); height: calc(100% - 4px * var(--z)); object-fit: contain; }
+.stamp-text { position: absolute; left: calc(2px * var(--z)); top: 50%; transform: translateY(-50%); white-space: pre; line-height: 1.2; font-family: "Noto Sans", "Segoe UI", sans-serif; }
+.stamp-checkbox { position: absolute; inset: calc(1px * var(--z)); border: 1px solid #000; }
+.stamp-checkbox.on { background:
+  linear-gradient(to top right, transparent calc(50% - 1px), #000 50%, transparent calc(50% + 1px)),
+  linear-gradient(to bottom right, transparent calc(50% - 1px), #000 50%, transparent calc(50% + 1px)); }
+.field.flash { animation: flash 0.5s ease-in-out 3; }
+@keyframes flash { 50% { background: color-mix(in srgb, var(--c, #2f6fb3) 45%, transparent); } }
 
 .inspector { font-size: 13px; line-height: 1.4; }
 .inspector .field-label { margin-bottom: 6px; }
@@ -146,6 +164,17 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
 .warn-text { color: var(--bad); font-size: 12px; }
 
 .dialog { border: 0; border-radius: 10px; padding: 0; width: min(720px, 92vw); box-shadow: 0 10px 40px rgba(0,0,0,.3); }
+.about { width: min(600px, 92vw); }
+.about-head { display: flex; align-items: center; gap: 12px; }
+.about-head h2 { margin: 0; }
+.about-head .logo { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 10px; background: var(--accent); color: #fff; font-size: 24px; font-weight: 700; }
+.about-body { max-height: min(60vh, 520px); overflow: auto; margin: 12px 0; padding-right: 8px; line-height: 1.5; font-size: 13px; }
+.about-body h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 4px; }
+.about-body p { margin: 4px 0; }
+.about-body ul { margin: 4px 0; padding-left: 18px; }
+.about-links { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.about-body summary { cursor: pointer; color: var(--accent-2); margin-top: 6px; }
+.about-body pre { white-space: pre-wrap; font-size: 11px; background: var(--bg); padding: 8px; border-radius: 6px; max-height: 220px; overflow: auto; }
 .dialog::backdrop { background: rgba(10,20,35,.45); }
 .dialog-body { padding: 18px; display: flex; flex-direction: column; gap: 10px; }
 .dialog-body h2 { margin: 0; font-size: 16px; text-transform: none; color: var(--ink); letter-spacing: 0; }

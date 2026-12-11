@@ -26,7 +26,7 @@
     "active": true,
     "targets": ["msi"],
     "icon": ["icons/icon.ico"],
-    "copyright": "Signy contributors. Licensed under GPL-3.0-or-later.",
+    "copyright": "Copyright (C) 2026 znraznra and Signy contributors. Licensed under GPL-3.0-or-later.",
     "category": "Productivity"
   }
 }
