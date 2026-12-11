@@ -1,0 +1,1384 @@
+// Signy front end. Plain ES modules, no build step. The Rust backend does all PDF work.
+import * as pdfjs from "./vendor/pdf.mjs";
+
+pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdf.worker.mjs", import.meta.url).href;
+
+const T = window.__TAURI__;
+if (!T) {
+  document.body.insertAdjacentHTML(
+    "afterbegin",
+    '<p style="padding:12px;background:#fdf3f2">Open Signy as the desktop app. The browser preview cannot reach the Rust backend.</p>'
+  );
+}
+const invoke = (cmd, args) => T.core.invoke(cmd, args);
+const openDialog = (options) => invoke("plugin:dialog|open", { options });
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+const KIND_LABEL = { signature: "Signature", initials: "Initials", date: "Date", text: "Text", checkbox: "Checkbox" };
+const DEFAULT_SIZE = { signature: [0.24, 0.06], initials: [0.1, 0.05], date: [0.16, 0.035], text: [0.24, 0.035], checkbox: [0.025, 0] };
+const PALETTE = ["#2f6fb3", "#b35c00", "#1f7a4d", "#7a3fb3", "#b3261e"];
+// Typed signatures use the same font as the PDFs, so every character is drawn as typed.
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+let seq = 0;
+const newId = () => "f" + Date.now().toString(36) + (seq++).toString(36);
+const todayText = () => new Date().toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", numberingSystem: "latn" });
+const baseName = (p) => p.split(/[\\/]/).pop();
+const stem = (p) => baseName(p).replace(/\.[^.]+$/, "");
+
+function setStatus(text, isError = false) {
+  const el = $("#status");
+  el.textContent = text;
+  el.style.color = isError ? "#ffd2cf" : "";
+}
+
+// ---------------------------------------------------------------- state
+const S = {
+  mode: "single",
+  docs: [],
+  active: 0,
+  signers: ["Signer 1"],
+  signer: "Signer 1",
+  captured: {}, // signer -> { signature?: {dataUrl,id}, initials?: {dataUrl,id} }
+  selSign: null,
+  outDir: null,
+  library: [],
+};
+const B = {
+  tpl: null, // { path, name, pdf, pages, fields, values }
+  inputs: [], // document paths
+  rows: [],
+  headers: [],
+  captured: {}, // kind -> {dataUrl,id}
+  outDir: null,
+  selBatch: null,
+};
+
+const signerColor = (name) => PALETTE[Math.max(0, S.signers.indexOf(name)) % PALETTE.length];
+
+// The value a field will be signed with. Signature and initials come from the
+// capture for that signer; text, date and checkbox come from the document.
+function valueFor(doc, f, cap) {
+  if (f.kind === "signature" || f.kind === "initials") {
+    const c = cap?.[f.kind];
+    return c ? { type: "image", data: c.dataUrl } : null;
+  }
+  const v = doc.values[f.id];
+  if (v) return v;
+  if (f.kind === "checkbox") return f.defaultValue === "checked" ? { type: "checkbox", checked: true } : null;
+  if (f.defaultValue) return { type: "text", value: f.defaultValue };
+  return null;
+}
+
+// ---------------------------------------------------------------- viewer
+class Viewer {
+  constructor(el, opts) {
+    this.el = el;
+    this.o = opts;
+    this.doc = null;
+    this.zoom = 1;
+    this.tool = null;
+    this.sel = null;
+    this.pages = [];
+    this.cur = 0;
+    this.drag = null;
+    this.token = 0;
+    this.io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) if (e.isIntersecting) this.renderPage(this.pages[+e.target.dataset.idx]);
+      },
+      { root: el, rootMargin: "700px 0px" }
+    );
+    el.addEventListener("pointerdown", (e) => this.down(e));
+    el.addEventListener("pointermove", (e) => this.move(e));
+    el.addEventListener("pointerup", (e) => this.up(e));
+    el.addEventListener("pointercancel", (e) => this.up(e));
+    el.addEventListener("scroll", () => this.updatePageInfo());
+  }
+
+  async load(doc) {
+    const token = ++this.token;
+    this.io.disconnect();
+    this.doc = doc;
+    this.sel = null;
+    this.pages = [];
+    this.el.innerHTML = "";
+    if (!doc) {
+      this.o.onPage?.(0, 0);
+      return;
+    }
+    for (let i = 0; i < doc.pdf.numPages; i++) {
+      const page = await doc.pdf.getPage(i + 1);
+      if (token !== this.token) return;
+      const vp = page.getViewport({ scale: 1 });
+      const wrap = document.createElement("div");
+      wrap.className = "page";
+      wrap.dataset.idx = String(i);
+      const canvas = document.createElement("canvas");
+      const overlay = document.createElement("div");
+      overlay.className = "overlay";
+      wrap.append(canvas, overlay);
+      this.el.append(wrap);
+      const p = { idx: i, page, w1: vp.width, h1: vp.height, wrap, canvas, overlay, rendered: false, task: null };
+      this.pages.push(p);
+      this.sizePage(p);
+      this.io.observe(wrap);
+    }
+    this.renderOverlays();
+    this.updatePageInfo();
+  }
+
+  sizePage(p) {
+    p.wrap.style.width = p.w1 * this.zoom + "px";
+    p.wrap.style.height = p.h1 * this.zoom + "px";
+  }
+
+  async renderPage(p) {
+    if (!p || p.rendered) return;
+    p.rendered = true;
+    const dpr = window.devicePixelRatio || 1;
+    const vp = p.page.getViewport({ scale: this.zoom * dpr });
+    p.canvas.width = Math.floor(vp.width);
+    p.canvas.height = Math.floor(vp.height);
+    p.canvas.style.width = vp.width / dpr + "px";
+    p.canvas.style.height = vp.height / dpr + "px";
+    p.task = p.page.render({ canvasContext: p.canvas.getContext("2d"), viewport: vp });
+    try {
+      await p.task.promise;
+    } catch (_) {
+      p.rendered = false; // cancelled by a zoom change
+    }
+  }
+
+  setZoom(z) {
+    this.zoom = clamp(z, 0.4, 3);
+    for (const p of this.pages) {
+      p.task?.cancel();
+      p.rendered = false;
+      this.sizePage(p);
+      this.io.unobserve(p.wrap);
+      this.io.observe(p.wrap);
+    }
+    this.o.onZoom?.(this.zoom);
+    this.renderOverlays();
+  }
+
+  goto(i) {
+    this.pages[clamp(i, 0, this.pages.length - 1)]?.wrap.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+
+  updatePageInfo() {
+    if (!this.pages.length) return this.o.onPage?.(0, 0);
+    const top = this.el.getBoundingClientRect().top;
+    let idx = 0;
+    this.pages.forEach((p, i) => {
+      if (p.wrap.getBoundingClientRect().top - top <= 60) idx = i;
+    });
+    this.cur = idx;
+    this.o.onPage?.(idx + 1, this.pages.length);
+  }
+
+  setTool(kind) {
+    this.tool = kind;
+    for (const p of this.pages) p.wrap.classList.toggle("placing", !!kind);
+  }
+
+  field(id) {
+    return this.doc?.fields.find((f) => f.id === id);
+  }
+
+  select(id) {
+    this.sel = id;
+    this.renderOverlays();
+    this.o.onSelect?.(id);
+  }
+
+  removeSelected() {
+    if (!this.doc || !this.sel) return;
+    this.doc.fields = this.doc.fields.filter((f) => f.id !== this.sel);
+    this.sel = null;
+    this.renderOverlays();
+    this.o.onChange?.();
+  }
+
+  renderOverlays() {
+    for (const p of this.pages) this.renderOverlay(p);
+  }
+
+  renderOverlay(p) {
+    p.overlay.innerHTML = "";
+    if (!this.doc) return;
+    for (const f of this.doc.fields.filter((x) => x.page === p.idx)) {
+      const el = document.createElement("div");
+      const filled = this.o.isFilled?.(this.doc, f);
+      el.className = `field ${f.kind}${f.id === this.sel ? " selected" : ""}${filled ? " filled" : ""}`;
+      el.dataset.id = f.id;
+      el.style.left = f.x * 100 + "%";
+      el.style.top = f.y * 100 + "%";
+      el.style.width = f.w * 100 + "%";
+      el.style.height = f.h * 100 + "%";
+      el.style.setProperty("--c", this.o.colorFor(f.signer));
+      const extra = this.o.fieldLabel?.(f) ?? f.signer;
+      el.innerHTML = `<span class="tag">${esc(KIND_LABEL[f.kind])}${extra ? " · " + esc(extra) : ""}</span><span class="handle"></span>`;
+      p.overlay.append(el);
+    }
+  }
+
+  norm(p, e) {
+    const r = p.wrap.getBoundingClientRect();
+    return { u: clamp((e.clientX - r.left) / r.width, 0, 1), v: clamp((e.clientY - r.top) / r.height, 0, 1) };
+  }
+
+  pageFor(e) {
+    const wrap = e.target.closest?.(".page");
+    return wrap ? this.pages[+wrap.dataset.idx] : null;
+  }
+
+  down(e) {
+    if (e.button !== 0 || !this.doc) return;
+    const p = this.pageFor(e);
+    if (!p) return;
+    const handle = e.target.closest(".handle");
+    const el = e.target.closest(".field");
+    if (handle && el) {
+      const f = this.field(el.dataset.id);
+      this.select(f.id);
+      this.drag = { mode: "resize", f, p };
+    } else if (el) {
+      const f = this.field(el.dataset.id);
+      this.select(f.id);
+      const n = this.norm(p, e);
+      this.drag = { mode: "move", f, p, ox: n.u - f.x, oy: n.v - f.y };
+    } else if (this.tool) {
+      const n = this.norm(p, e);
+      this.drag = { mode: "create", p, u0: n.u, v0: n.v, u1: n.u, v1: n.v };
+    } else {
+      this.select(null);
+      return;
+    }
+    p.wrap.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }
+
+  move(e) {
+    const d = this.drag;
+    if (!d) return;
+    const n = this.norm(d.p, e);
+    if (d.mode === "create") {
+      d.u1 = n.u;
+      d.v1 = n.v;
+      this.showPreview(d);
+    } else if (d.mode === "move") {
+      d.f.x = clamp(n.u - d.ox, 0, 1 - d.f.w);
+      d.f.y = clamp(n.v - d.oy, 0, 1 - d.f.h);
+      this.renderOverlay(d.p);
+    } else if (d.mode === "resize") {
+      d.f.w = clamp(n.u - d.f.x, 0.02, 1 - d.f.x);
+      d.f.h = d.f.kind === "checkbox" ? (d.f.w * d.p.w1) / d.p.h1 : clamp(n.v - d.f.y, 0.01, 1 - d.f.y);
+      this.renderOverlay(d.p);
+    }
+  }
+
+  showPreview(d) {
+    let box = d.p.overlay.querySelector(".preview");
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "field preview";
+      box.style.borderStyle = "solid";
+      d.p.overlay.append(box);
+    }
+    box.style.left = Math.min(d.u0, d.u1) * 100 + "%";
+    box.style.top = Math.min(d.v0, d.v1) * 100 + "%";
+    box.style.width = Math.abs(d.u1 - d.u0) * 100 + "%";
+    box.style.height = Math.abs(d.v1 - d.v0) * 100 + "%";
+    box.style.setProperty("--c", this.o.colorFor(this.o.signer()));
+  }
+
+  up() {
+    const d = this.drag;
+    if (!d) return;
+    this.drag = null;
+    if (d.mode !== "create") {
+      this.o.onChange?.();
+      return;
+    }
+    d.p.overlay.querySelector(".preview")?.remove();
+    let w = Math.abs(d.u1 - d.u0);
+    let h = Math.abs(d.v1 - d.v0);
+    let x = Math.min(d.u0, d.u1);
+    let y = Math.min(d.v0, d.v1);
+    const kind = this.tool;
+    if (w < 0.01 || h < 0.008) {
+      // A plain click places a field at the default size.
+      const [dw, dh] = DEFAULT_SIZE[kind];
+      w = dw;
+      h = dh || (dw * d.p.w1) / d.p.h1;
+      x = clamp(d.u0, 0, 1 - w);
+      y = clamp(d.v0, 0, 1 - h);
+    }
+    const f = {
+      id: newId(),
+      kind,
+      page: d.p.idx,
+      x,
+      y,
+      w,
+      h,
+      signer: this.o.signer(),
+      required: kind === "signature" || kind === "initials",
+      dataKey: null,
+      defaultValue: kind === "date" ? todayText() : null,
+    };
+    this.doc.fields.push(f);
+    this.setTool(null);
+    this.o.onToolDone?.();
+    this.sel = f.id;
+    this.o.onChange?.();
+  }
+}
+
+// ---------------------------------------------------------------- documents
+async function openPdf(path) {
+  const buf = await invoke("read_pdf", { path });
+  const pdf = await pdfjs.getDocument({ data: new Uint8Array(buf) }).promise;
+  return { path, name: baseName(path), pdf, pages: pdf.numPages, fields: [], values: {} };
+}
+
+async function openAll(paths) {
+  const opened = [];
+  for (const p of paths) {
+    try {
+      opened.push(await openPdf(p));
+    } catch (err) {
+      setStatus(`Could not open ${baseName(p)}: ${err}`, true);
+    }
+  }
+  return opened;
+}
+
+// ---------------------------------------------------------------- sign workspace
+const signViewer = new Viewer($("#viewer"), {
+  signer: () => S.signer,
+  colorFor: (signer) => signerColor(signer),
+  isFilled: (doc, f) => !!valueFor(doc, f, S.captured[f.signer]),
+  fieldLabel: (f) => f.signer,
+  onSelect: (id) => {
+    S.selSign = id;
+    renderInspector();
+  },
+  onChange: () => renderSign(),
+  onToolDone: () => renderToolButtons(),
+  onPage: (n, t) => ($("#pageInfo").textContent = t ? `Page ${n} of ${t}` : "No document"),
+  onZoom: (z) => ($("#zoomInfo").textContent = Math.round(z * 100) + "%"),
+});
+
+const curDoc = () => S.docs[S.active];
+
+function renderSign() {
+  renderDocList();
+  renderSigners();
+  renderInspector();
+  renderFillList();
+  renderQuick();
+  renderFinishMsg();
+  signViewer.renderOverlays();
+}
+
+function renderDocList() {
+  $("#docList").innerHTML = S.docs
+    .map(
+      (d, i) => `<li class="${i === S.active ? "active" : ""}" data-i="${i}">
+        <span class="name" title="${esc(d.path)}">${esc(d.name)}</span>
+        <span class="muted">${d.pages}p · ${d.fields.length}f</span>
+        <button class="x" data-rm="${i}" aria-label="Remove ${esc(d.name)}">×</button></li>`
+    )
+    .join("");
+  $("#docHint").textContent = S.docs.length
+    ? `${S.docs.length} document${S.docs.length > 1 ? "s" : ""}. Use the tools above the page to place fields.`
+    : "No documents yet.";
+}
+
+function renderToolButtons() {
+  $$("#view-sign .tool").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tool === signViewer.tool)));
+  $$("#view-batch .tool").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tool === batchViewer.tool)));
+}
+
+function renderSigners() {
+  $("#signerSelect").innerHTML = S.signers.map((s) => `<option ${s === S.signer ? "selected" : ""}>${esc(s)}</option>`).join("");
+  $("#signerName").value = S.signer;
+  $("#activeSignerName").textContent = S.signer;
+}
+
+function renderInspector() {
+  const box = $("#inspector");
+  const f = curDoc()?.fields.find((x) => x.id === S.selSign);
+  if (!f) {
+    box.className = "inspector muted";
+    box.textContent = "Click a field on the page to edit it.";
+    return;
+  }
+  box.className = "inspector";
+  const signerOpts = S.signers.map((s) => `<option ${s === f.signer ? "selected" : ""}>${esc(s)}</option>`).join("");
+  box.innerHTML = `
+    <div><strong>${KIND_LABEL[f.kind]}</strong> · page ${f.page + 1}</div>
+    <label class="field-label">Signer <select id="insSigner" class="input">${signerOpts}</select></label>
+    <label class="check"><input type="checkbox" id="insReq" ${f.required ? "checked" : ""}> Required</label>
+    ${f.kind === "text" || f.kind === "date"
+      ? `<label class="field-label">Default value <input id="insDef" class="input" value="${esc(f.defaultValue || "")}"></label>`
+      : ""}
+    ${f.kind === "checkbox"
+      ? `<label class="check"><input type="checkbox" id="insDefChk" ${f.defaultValue === "checked" ? "checked" : ""}> Checked by default</label>`
+      : ""}
+    <button id="insDelete" class="btn ghost">Delete field</button>`;
+  $("#insSigner").onchange = (e) => {
+    f.signer = e.target.value;
+    renderSign();
+  };
+  $("#insReq").onchange = (e) => {
+    f.required = e.target.checked;
+    renderFinishMsg();
+  };
+  $("#insDef")?.addEventListener("change", (e) => {
+    f.defaultValue = e.target.value || null;
+    renderSign();
+  });
+  $("#insDefChk")?.addEventListener("change", (e) => {
+    f.defaultValue = e.target.checked ? "checked" : null;
+    renderSign();
+  });
+  $("#insDelete").onclick = () => signViewer.removeSelected();
+}
+
+// Signature library items that have been used, most used first. Feeds the quick-access chips.
+const frequentSignatures = () => S.library.filter((s) => s.useCount > 0).slice(0, 3);
+
+function renderQuick() {
+  const wrap = $("#quickSigs");
+  if (!S.library.length) {
+    wrap.innerHTML = `<span class="hint">No saved signatures yet. Use Choose… to draw, type or upload one.</span>`;
+    return;
+  }
+  const chips = frequentSignatures();
+  wrap.innerHTML = chips.length
+    ? chips
+        .map(
+          (s, i) => `<button class="chip" data-quick="${i}" title="Used ${s.useCount} times">
+            <img src="${s.dataUrl}" alt=""> ${esc(s.name)} <span class="muted">(${KIND_LABEL[s.kind]})</span></button>`
+        )
+        .join("")
+    : `<span class="hint">Your most-used signatures will appear here.</span>`;
+  $$("[data-quick]", wrap).forEach((b) => {
+    b.onclick = () => {
+      const s = chips[+b.dataset.quick];
+      S.captured[S.signer] ??= {};
+      S.captured[S.signer][s.kind] = { dataUrl: s.dataUrl, id: s.id };
+      setStatus(`Applied ${s.name} for ${S.signer}.`);
+      renderSign();
+    };
+  });
+}
+
+function renderFillList() {
+  const box = $("#fillList");
+  const items = [];
+  S.docs.forEach((doc, di) => {
+    for (const f of doc.fields.filter((x) => x.signer === S.signer)) items.push({ doc, di, f });
+  });
+  if (!items.length) {
+    box.innerHTML = `<p class="hint">No fields for ${esc(S.signer)} yet. Place a field and set its signer in the inspector.</p>`;
+    return;
+  }
+  const cap = S.captured[S.signer] || {};
+  box.innerHTML = items
+    .map(({ doc, f }) => {
+      let control;
+      if (f.kind === "signature" || f.kind === "initials") {
+        const c = cap[f.kind];
+        control = c
+          ? `<div class="row gap"><img src="${c.dataUrl}" alt="" style="height:28px;max-width:120px;object-fit:contain"><span class="badge def">Signed</span>
+               <button class="chip" data-choose="${f.kind}">Change</button></div>`
+          : `<div class="row gap"><span class="badge">Not signed</span><button class="chip" data-choose="${f.kind}">Choose…</button></div>`;
+      } else if (f.kind === "checkbox") {
+        control = `<label class="check"><input type="checkbox" data-fill="${f.id}" ${valueFor(doc, f, null)?.checked ? "checked" : ""}> Checked</label>`;
+      } else {
+        const cur = doc.values[f.id]?.value ?? f.defaultValue ?? "";
+        control = `<input class="input" data-fill="${f.id}" value="${esc(cur)}" aria-label="${esc(KIND_LABEL[f.kind])} value">`;
+      }
+      return `<div class="fill-item">
+        <div class="doc">${esc(doc.name)} · ${KIND_LABEL[f.kind]} · page ${f.page + 1}${f.required ? " · required" : ""}</div>
+        ${control}
+        <button class="chip" data-locate="${S.docs.indexOf(doc)}:${f.id}" style="margin-top:4px">Show on page</button>
+      </div>`;
+    })
+    .join("");
+
+  $$("[data-choose]", box).forEach((b) => {
+    b.onclick = () =>
+      openPicker(b.dataset.choose, S.signer, (sel) => {
+        S.captured[S.signer] ??= {};
+        S.captured[S.signer][b.dataset.choose] = sel;
+        renderSign();
+      });
+  });
+  $$("[data-fill]", box).forEach((el) => {
+    const id = el.dataset.fill;
+    const doc = S.docs.find((d) => d.fields.some((f) => f.id === id));
+    if (el.type === "checkbox") {
+      el.onchange = () => {
+        doc.values[id] = { type: "checkbox", checked: el.checked };
+        signViewer.renderOverlays();
+      };
+    } else {
+      el.oninput = () => {
+        if (el.value === "") delete doc.values[id];
+        else doc.values[id] = { type: "text", value: el.value };
+        signViewer.renderOverlays();
+      };
+    }
+  });
+  $$("[data-locate]", box).forEach((b) => {
+    b.onclick = async () => {
+      const [di, id] = b.dataset.locate.split(":");
+      await setActiveDoc(+di);
+      S.selSign = id;
+      const f = S.docs[+di].fields.find((x) => x.id === id);
+      signViewer.select(id);
+      signViewer.goto(f.page);
+    };
+  });
+}
+
+function renderFinishMsg() {
+  const missing = [];
+  let filled = 0;
+  for (const doc of S.docs) {
+    for (const f of doc.fields) {
+      if (valueFor(doc, f, S.captured[f.signer])) filled++;
+      else if (f.required) missing.push(`${doc.name} p${f.page + 1} ${KIND_LABEL[f.kind]} (${f.signer})`);
+    }
+  }
+  const msg = $("#finishMsg");
+  msg.textContent = missing.length
+    ? `Still needed: ${missing.slice(0, 3).join("; ")}${missing.length > 3 ? ` and ${missing.length - 3} more` : ""}.`
+    : S.docs.length
+      ? `${filled} field${filled === 1 ? "" : "s"} ready across ${S.docs.length} document${S.docs.length > 1 ? "s" : ""}.`
+      : "Add a PDF to begin.";
+  msg.style.color = missing.length ? "var(--warn)" : "";
+}
+
+async function setActiveDoc(i) {
+  S.active = i;
+  S.selSign = null;
+  await signViewer.load(S.docs[i] || null);
+  renderSign();
+}
+
+async function addDocs(paths) {
+  const opened = await openAll(paths);
+  if (!opened.length) return;
+  if (S.mode === "single") {
+    S.docs = [opened[0]];
+    await setActiveDoc(0);
+  } else {
+    const first = S.docs.length;
+    S.docs.push(...opened);
+    await setActiveDoc(first);
+  }
+  setStatus(`${opened.length} document${opened.length > 1 ? "s" : ""} added.`);
+}
+
+// ---------------------------------------------------------------- finishing a session
+function buildDocuments(docs, capOf) {
+  const missing = [];
+  const payload = docs.map((doc) => {
+    const values = {};
+    for (const f of doc.fields) {
+      const v = valueFor(doc, f, capOf(f));
+      if (v) values[f.id] = v;
+      else if (f.required) missing.push(`${doc.name}: ${KIND_LABEL[f.kind]} on page ${f.page + 1}`);
+    }
+    return { input: doc.path, fields: doc.fields, values };
+  });
+  return { payload, missing };
+}
+
+function signatureIdsFrom(capMaps) {
+  const ids = new Set();
+  for (const cap of capMaps) for (const kind of ["signature", "initials"]) if (cap?.[kind]?.id) ids.add(cap[kind].id);
+  return [...ids];
+}
+
+function renderResults(box, results) {
+  box.innerHTML = results
+    .map((r) =>
+      r.error
+        ? `<div class="res err">${esc(baseName(r.input))}<div class="path">${esc(r.error)}</div></div>`
+        : `<div class="res ok">${esc(baseName(r.output))}<div class="path">${esc(r.output)}</div>
+             <button class="chip" data-open="${esc(r.output)}">Show in folder</button></div>`
+    )
+    .join("");
+  $$("[data-open]", box).forEach((b) => (b.onclick = () => invoke("reveal_path", { path: b.dataset.open })));
+}
+
+async function pickFolder() {
+  return (await openDialog({ directory: true, multiple: false, title: "Choose an output folder" })) || null;
+}
+
+async function finishSign() {
+  if (!S.docs.length) return setStatus("Add a PDF first.", true);
+  const { payload, missing } = buildDocuments(S.docs, (f) => S.captured[f.signer]);
+  if (missing.length) {
+    renderFinishMsg();
+    return setStatus(`Fill the required fields first: ${missing[0]}`, true);
+  }
+  if (!payload.some((d) => Object.keys(d.values).length)) return setStatus("Nothing to sign yet.", true);
+  S.outDir ??= await pickFolder();
+  if (!S.outDir) return;
+  $("#outDir").value = S.outDir;
+  const signers = S.signers.filter((s) => payload.some((d) => d.fields.some((f) => f.signer === s && d.values[f.id])));
+  $("#btnFinish").disabled = true;
+  try {
+    const results = await invoke("sign_documents", {
+      req: {
+        documents: payload,
+        signers,
+        outputDir: S.outDir,
+        appendCertificate: $("#appendCert").checked,
+        signatureIds: signatureIdsFrom(Object.values(S.captured)),
+      },
+    });
+    renderResults($("#results"), results);
+    const ok = results.filter((r) => r.output).length;
+    setStatus(`Signed ${ok} of ${results.length} document${results.length > 1 ? "s" : ""}.`);
+    await loadLibrary();
+  } catch (err) {
+    setStatus(String(err), true);
+  } finally {
+    $("#btnFinish").disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------- batch workspace
+const batchViewer = new Viewer($("#bViewer"), {
+  signer: () => B.signer,
+  colorFor: () => PALETTE[0],
+  isFilled: (doc, f) => !!valueFor(doc, f, B.captured),
+  fieldLabel: (f) => (f.dataKey ? `⇢ ${f.dataKey}` : ""),
+  onSelect: (id) => {
+    B.selBatch = id;
+    renderBatchInspector();
+  },
+  onChange: () => renderBatch(),
+  onToolDone: () => renderToolButtons(),
+  onPage: (n, t) => ($("#bPageInfo").textContent = t ? `Page ${n} of ${t}` : "No template"),
+  onZoom: (z) => ($("#bZoomInfo").textContent = Math.round(z * 100) + "%"),
+});
+B.signer = "Signer 1";
+
+function renderBatch() {
+  renderBatchInputs();
+  renderBatchInspector();
+  renderBatchSig();
+  const n = B.inputs.length;
+  const sigFields = B.tpl ? B.tpl.fields.filter((f) => f.kind === "signature" || f.kind === "initials").length : 0;
+  $("#batchMsg").textContent =
+    `${n} document${n === 1 ? "" : "s"}` +
+    (B.rows.length ? ` · ${B.rows.length} CSV rows` : "") +
+    (sigFields ? ` · ${sigFields} signature field${sigFields > 1 ? "s" : ""}` : "");
+  batchViewer.renderOverlays();
+}
+
+function renderBatchInputs() {
+  $("#batchInputs").innerHTML = B.inputs
+    .map((p, i) => `<li><span class="name" title="${esc(p)}">${esc(baseName(p))}</span><button class="x" data-rm="${i}" aria-label="Remove">×</button></li>`)
+    .join("");
+  $$("#batchInputs [data-rm]").forEach((b) => (b.onclick = () => {
+    B.inputs.splice(+b.dataset.rm, 1);
+    renderBatch();
+  }));
+  $("#csvInfo").textContent = B.headers.length ? `${B.rows.length} rows · columns: ${B.headers.join(", ")}` : "";
+}
+
+function renderBatchSig() {
+  const quick = $("#batchQuick");
+  const chips = frequentSignatures();
+  quick.innerHTML =
+    chips.map((s, i) => `<button class="chip" data-bq="${i}"><img src="${s.dataUrl}" alt=""> ${esc(s.name)}</button>`).join("") ||
+    `<span class="hint">No frequently used signatures yet.</span>`;
+  $$("[data-bq]", quick).forEach((b) => (b.onclick = () => {
+    const s = chips[+b.dataset.bq];
+    B.captured[s.kind] = { dataUrl: s.dataUrl, id: s.id };
+    renderBatch();
+  }));
+  const ready = ["signature", "initials"].filter((k) => B.captured[k]).map((k) => `${KIND_LABEL[k]} ready`);
+  $("#batchSigInfo").textContent = ready.length ? ready.join(" · ") : "Choose a signature for the signature fields.";
+}
+
+function renderBatchInspector() {
+  const box = $("#bInspector");
+  const f = B.tpl?.fields.find((x) => x.id === B.selBatch);
+  if (!f) {
+    box.className = "inspector muted";
+    box.textContent = "Click a field on the template to edit it.";
+    return;
+  }
+  box.className = "inspector";
+  const cols = B.headers.map((h) => `<option ${f.dataKey === h ? "selected" : ""}>${esc(h)}</option>`).join("");
+  box.innerHTML = `
+    <div><strong>${KIND_LABEL[f.kind]}</strong> · page ${f.page + 1}</div>
+    <label class="check"><input type="checkbox" id="bReq" ${f.required ? "checked" : ""}> Required</label>
+    ${f.kind === "text" || f.kind === "date"
+      ? `<label class="field-label">Default value <input id="bDef" class="input" value="${esc(f.defaultValue || "")}"></label>
+         <label class="field-label">CSV column
+           <select id="bCsv" class="input"><option value="">None</option>${cols}</select></label>`
+      : ""}
+    ${f.kind === "checkbox"
+      ? `<label class="check"><input type="checkbox" id="bDefChk" ${f.defaultValue === "checked" ? "checked" : ""}> Checked by default</label>`
+      : ""}
+    <button id="bDelete" class="btn ghost">Delete field</button>`;
+  $("#bReq").onchange = (e) => (f.required = e.target.checked);
+  $("#bDef")?.addEventListener("change", (e) => (f.defaultValue = e.target.value || null));
+  $("#bCsv")?.addEventListener("change", (e) => (f.dataKey = e.target.value || null));
+  $("#bDefChk")?.addEventListener("change", (e) => (f.defaultValue = e.target.checked ? "checked" : null));
+  $("#bDelete").onclick = () => batchViewer.removeSelected();
+}
+
+async function setBatchTemplate(doc) {
+  B.tpl = doc;
+  B.selBatch = null;
+  await batchViewer.load(doc);
+  renderBatch();
+}
+
+async function runBatch() {
+  if (!B.tpl) return setStatus("Choose a template PDF first.", true);
+  if (!B.inputs.length) return setStatus("Add documents to sign.", true);
+  const sigFields = B.tpl.fields.filter((f) => f.kind === "signature" || f.kind === "initials");
+  if (sigFields.some((f) => !B.captured[f.kind])) return setStatus("Choose a signature for the batch first.", true);
+  B.signer = $("#batchSigner").value.trim() || "Signer 1";
+  B.outDir ??= await pickFolder();
+  if (!B.outDir) return;
+  $("#batchOut").value = B.outDir;
+
+  // Base values: signature images and checkbox states, shared by every job.
+  const base = {};
+  for (const f of B.tpl.fields) {
+    if ((f.kind === "signature" || f.kind === "initials") && B.captured[f.kind]) {
+      base[f.id] = { type: "image", data: B.captured[f.kind].dataUrl };
+    } else if (f.kind === "checkbox") {
+      base[f.id] = { type: "checkbox", checked: f.defaultValue === "checked" };
+    }
+  }
+  const progress = $("#batchProgress");
+  const bar = $("#batchBar");
+  progress.classList.remove("hidden");
+  bar.style.width = "0%";
+  const unlisten = await T.event.listen("sign-progress", (e) => {
+    const { done, total } = e.payload;
+    bar.style.width = total ? `${Math.round((done / total) * 100)}%` : "0%";
+  });
+  $("#btnBatchRun").disabled = true;
+  try {
+    const results = await invoke("batch_sign", {
+      req: {
+        inputs: B.inputs,
+        template: B.tpl.fields,
+        base,
+        rows: B.rows,
+        signers: [B.signer],
+        outputDir: B.outDir,
+        appendCertificate: $("#batchCert").checked,
+        signatureIds: signatureIdsFrom([B.captured]),
+      },
+    });
+    renderResults($("#batchResults"), results);
+    const ok = results.filter((r) => r.output).length;
+    setStatus(`Batch finished: ${ok} of ${results.length} signed.`);
+    await loadLibrary();
+  } catch (err) {
+    setStatus(String(err), true);
+  } finally {
+    unlisten();
+    $("#btnBatchRun").disabled = false;
+    setTimeout(() => progress.classList.add("hidden"), 1500);
+  }
+}
+
+// ---------------------------------------------------------------- signature picker
+let pick = { kind: "signature", tab: "frequent", sel: null, onPick: null, pad: null };
+const dlg = $("#pickDialog");
+
+function openPicker(kind, who, onPick) {
+  pick = { kind, tab: "frequent", sel: null, onPick, pad: null };
+  $("#pickTitle").textContent = `Choose a ${KIND_LABEL[kind].toLowerCase()} for ${who}`;
+  renderPickTab();
+  dlg.showModal();
+}
+
+const setPickUse = (enabled) => ($("#pickUse").disabled = !enabled);
+
+function cardHtml(s) {
+  return `<div class="card" data-id="${s.id}" role="button" tabindex="0">
+    <div class="thumb"><img src="${s.dataUrl}" alt="${esc(s.name)}"></div>
+    <div class="name">${esc(s.name)}</div>
+    <div class="meta">${KIND_LABEL[s.kind]} · used ${s.useCount}×${s.isDefault ? ' · <span class="badge def">Default</span>' : ""}</div>
+  </div>`;
+}
+
+function renderPickTab() {
+  $$("[data-ptab]").forEach((b) => b.classList.toggle("active", b.dataset.ptab === pick.tab));
+  const body = $("#pickBody");
+  const ofKind = S.library.filter((s) => s.kind === pick.kind);
+  setPickUse(false);
+  pick.pad = null;
+
+  if (pick.tab === "frequent" || pick.tab === "library") {
+    const list = pick.tab === "frequent" ? ofKind.filter((s) => s.useCount > 0).slice(0, 8) : ofKind;
+    if (!list.length) {
+      body.innerHTML = `<p class="hint">${pick.tab === "frequent"
+        ? "Nothing used yet. Pick from Library, or draw, type or upload one."
+        : "Your library is empty. Draw, type or upload a signature."}</p>`;
+      return;
+    }
+    body.innerHTML = `<div class="cards small">${list.map(cardHtml).join("")}</div>`;
+    $$(".card", body).forEach((c) => {
+      c.onclick = () => {
+        const s = list.find((x) => x.id === c.dataset.id);
+        pick.sel = { dataUrl: s.dataUrl, id: s.id };
+        $$(".card", body).forEach((x) => x.classList.toggle("selected", x === c));
+        setPickUse(true);
+      };
+    });
+  } else if (pick.tab === "draw") {
+    body.innerHTML = `
+      <canvas id="pickPad" class="pad" width="520" height="180"></canvas>
+      <div class="row gap"><button class="btn ghost" id="pickClear">Clear</button></div>
+      <label class="check"><input type="checkbox" id="pickSave" checked> Save to library</label>
+      <input id="pickName" class="input" placeholder="Name, e.g. My signature" maxlength="80">`;
+    pick.pad = makePad($("#pickPad"));
+    pick.pad.onChange = (has) => setPickUse(has);
+    $("#pickClear").onclick = () => pick.pad.clear();
+  } else if (pick.tab === "type") {
+    body.innerHTML = `
+      <input id="pickType" class="input" placeholder="Type your name" maxlength="60">
+      <p id="pickWarn" class="warn-text"></p>
+      <canvas id="pickPad" class="pad" width="520" height="180"></canvas>
+      <label class="check"><input type="checkbox" id="pickSave" checked> Save to library</label>
+      <input id="pickName" class="input" placeholder="Name, e.g. Typed signature" maxlength="80">`;
+    const draw = async () => {
+      const text = $("#pickType").value;
+      const bad = await missingIn(text);
+      $("#pickWarn").textContent = bad.length ? `The PDF font cannot draw ${bad.join(", ")}. Remove or replace them.` : "";
+      renderTyped($("#pickPad"), bad.length ? "" : text);
+      setPickUse(!!text.trim() && !bad.length);
+    };
+    $("#pickType").oninput = draw;
+    pick.pad = { dataUrl: () => trimmedDataUrl($("#pickPad")) };
+  } else if (pick.tab === "upload") {
+    body.innerHTML = `
+      <p class="hint">PNG or JPEG. Tick the box to make a white background transparent.</p>
+      <label class="check"><input type="checkbox" id="pickWhite" checked> Make white background transparent</label>
+      <button class="btn" id="pickChoose">Choose image…</button>
+      <p id="pickUploadMsg" class="hint"></p>`;
+    $("#pickChoose").onclick = async () => {
+      const path = await openDialog({ multiple: false, filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg"] }] });
+      if (!path) return;
+      try {
+        const view = await invoke("sig_upload", { path, name: stem(path), kind: pick.kind, removeWhite: $("#pickWhite").checked });
+        await loadLibrary();
+        pick.sel = { dataUrl: view.dataUrl, id: view.id };
+        $("#pickUploadMsg").textContent = `Saved “${view.name}” to your library and selected it.`;
+        setPickUse(true);
+      } catch (err) {
+        $("#pickUploadMsg").textContent = String(err);
+      }
+    };
+  }
+}
+
+async function confirmPick() {
+  let sel = pick.sel;
+  if (pick.tab === "draw" || pick.tab === "type") {
+    const dataUrl = pick.pad?.dataUrl();
+    if (!dataUrl) return;
+    sel = { dataUrl, id: null };
+    if ($("#pickSave")?.checked) {
+      const name = $("#pickName").value.trim() || `${KIND_LABEL[pick.kind]} ${new Date().toLocaleDateString()}`;
+      try {
+        const source = pick.tab === "draw" ? "drawn" : "typed";
+        const view = await invoke("sig_create", { name, kind: pick.kind, source, dataUrl });
+        sel = { dataUrl: view.dataUrl, id: view.id };
+        await loadLibrary();
+      } catch (err) {
+        return setStatus(String(err), true);
+      }
+    }
+  }
+  if (!sel) return;
+  dlg.close();
+  pick.onPick?.(sel);
+}
+
+// Signature pad: draws on a transparent canvas and returns a trimmed PNG.
+function makePad(canvas) {
+  const ctx = canvas.getContext("2d");
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = "#111";
+  ctx.fillStyle = "#111";
+  let drawing = false;
+  let has = false;
+  let last = null;
+  const pos = (e) => {
+    const r = canvas.getBoundingClientRect();
+    return { x: ((e.clientX - r.left) * canvas.width) / r.width, y: ((e.clientY - r.top) * canvas.height) / r.height };
+  };
+  const pad = {
+    onChange: null,
+    clear() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      has = false;
+      pad.onChange?.(false);
+    },
+    dataUrl: () => (has ? trimmedDataUrl(canvas) : null),
+  };
+  canvas.addEventListener("pointerdown", (e) => {
+    drawing = true;
+    canvas.setPointerCapture(e.pointerId);
+    last = pos(e);
+    ctx.beginPath();
+    ctx.arc(last.x, last.y, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+    has = true;
+    pad.onChange?.(true);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!drawing) return;
+    const p = pos(e);
+    ctx.beginPath();
+    ctx.moveTo(last.x, last.y);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+    last = p;
+  });
+  const end = () => (drawing = false);
+  canvas.addEventListener("pointerup", end);
+  canvas.addEventListener("pointercancel", end);
+  return pad;
+}
+
+// Characters the embedded font cannot draw. Checked in Rust, against the same font the PDFs use.
+async function missingIn(text) {
+  if (!text.trim() || !T) return [];
+  return invoke("text_check", { text });
+}
+
+// Typed signatures are drawn by the Rust side with the same bundled fonts the PDF uses,
+// so the preview always matches the signed document. A newer call supersedes an older one.
+let typedSeq = 0;
+async function renderTyped(canvas, text) {
+  const seq = ++typedSeq;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!text.trim()) return;
+  const url = await invoke("text_signature", { text });
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  if (seq !== typedSeq) return;
+  const scale = Math.min((canvas.width - 16) / img.width, (canvas.height - 16) / img.height);
+  const w = img.width * scale;
+  const h = img.height * scale;
+  ctx.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+}
+
+// Crops transparent margins so the signature fills its box.
+function trimmedDataUrl(canvas) {
+  const ctx = canvas.getContext("2d");
+  const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  let x0 = width, y0 = height, x1 = -1, y1 = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (data[(y * width + x) * 4 + 3] > 8) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  }
+  if (x1 < 0) return null;
+  const pad = 6;
+  x0 = Math.max(0, x0 - pad);
+  y0 = Math.max(0, y0 - pad);
+  x1 = Math.min(width - 1, x1 + pad);
+  y1 = Math.min(height - 1, y1 + pad);
+  const out = document.createElement("canvas");
+  out.width = x1 - x0 + 1;
+  out.height = y1 - y0 + 1;
+  out.getContext("2d").drawImage(canvas, x0, y0, out.width, out.height, 0, 0, out.width, out.height);
+  return out.toDataURL("image/png");
+}
+
+// ---------------------------------------------------------------- signature library view
+async function loadLibrary() {
+  S.library = await invoke("sig_list");
+  renderQuick();
+  renderBatchSig();
+  renderSignatures();
+}
+
+function renderSignatures() {
+  const freq = frequentSignatures();
+  $("#sigFrequent").innerHTML = freq.length
+    ? freq.map(cardHtml).join("")
+    : `<p class="hint">Signatures you use will appear here, most used first.</p>`;
+  const lib = $("#sigLibrary");
+  if (!S.library.length) {
+    lib.innerHTML = `<p class="hint">No saved signatures yet.</p>`;
+    return;
+  }
+  lib.innerHTML = S.library
+    .map(
+      (s) => `<div class="card" data-id="${s.id}">
+        <div class="thumb"><img src="${s.dataUrl}" alt="${esc(s.name)}"></div>
+        <div class="name" data-name>${esc(s.name)}</div>
+        <div class="meta">${KIND_LABEL[s.kind]} · used ${s.useCount}×${s.lastUsedAt ? " · last " + new Date(s.lastUsedAt).toLocaleDateString() : ""}
+          ${s.isDefault ? ' · <span class="badge def">Default</span>' : ""}</div>
+        <div class="acts">
+          ${s.isDefault ? "" : `<button class="chip" data-act="default">Make default</button>`}
+          <button class="chip" data-act="rename">Rename</button>
+          <button class="chip" data-act="delete">Delete</button>
+        </div>
+      </div>`
+    )
+    .join("");
+  $$("#sigLibrary [data-act]").forEach((b) => {
+    const card = b.closest(".card");
+    const id = card.dataset.id;
+    b.onclick = async () => {
+      try {
+        if (b.dataset.act === "default") {
+          await invoke("sig_set_default", { id });
+          await loadLibrary();
+        } else if (b.dataset.act === "delete") {
+          if (!confirm("Delete this signature from your library?")) return;
+          await invoke("sig_delete", { id });
+          await loadLibrary();
+        } else if (b.dataset.act === "rename") {
+          const nameEl = card.querySelector("[data-name]");
+          const current = S.library.find((s) => s.id === id).name;
+          nameEl.outerHTML = `<div class="row gap" data-name><input class="input" value="${esc(current)}" maxlength="80"><button class="chip">Save</button></div>`;
+          const row = card.querySelector("[data-name]");
+          row.querySelector("button").onclick = async () => {
+            await invoke("sig_rename", { id, name: row.querySelector("input").value.trim() || current });
+            await loadLibrary();
+          };
+        }
+      } catch (err) {
+        setStatus(String(err), true);
+      }
+    };
+  });
+}
+
+const createPad = makePad($("#padCanvas"));
+async function refreshTypePreview() {
+  const text = $("#typeText").value;
+  const bad = await missingIn(text);
+  $("#typeWarn").textContent = bad.length ? `The PDF font cannot draw ${bad.join(", ")}. Remove or replace them.` : "";
+  renderTyped($("#typePreview"), bad.length ? "" : text);
+}
+$("#typeText").addEventListener("input", refreshTypePreview);
+$("#padClear").onclick = () => createPad.clear();
+$$("[data-pad]").forEach((b) => (b.onclick = () => {
+  $$("[data-pad]").forEach((x) => x.classList.toggle("active", x === b));
+  $("#padDraw").classList.toggle("hidden", b.dataset.pad !== "draw");
+  $("#padType").classList.toggle("hidden", b.dataset.pad !== "type");
+}));
+
+async function saveFromCreator() {
+  const kind = $("#newSigKind").value;
+  const name = $("#newSigName").value.trim();
+  if (!name) return setStatus("Give the signature a name.", true);
+  const typing = !$("#padType").classList.contains("hidden");
+  if (typing && (await missingIn($("#typeText").value)).length) return setStatus("The PDF font cannot draw some characters in that name.", true);
+  const dataUrl = typing ? trimmedDataUrl($("#typePreview")) : createPad.dataUrl();
+  if (!dataUrl) return setStatus(typing ? "Type your name first." : "Draw a signature first.", true);
+  try {
+    await invoke("sig_create", { name, kind, source: typing ? "typed" : "drawn", dataUrl });
+    createPad.clear();
+    $("#typeText").value = "";
+    refreshTypePreview();
+    $("#newSigName").value = "";
+    await loadLibrary();
+    setStatus(`Saved “${name}” to your library.`);
+  } catch (err) {
+    setStatus(String(err), true);
+  }
+}
+
+// ---------------------------------------------------------------- templates
+async function loadTemplateNames() {
+  const names = await invoke("tpl_list");
+  const opts = names.length ? names.map((n) => `<option>${esc(n)}</option>`).join("") : "<option value=''>No templates</option>";
+  $("#tplSelect").innerHTML = opts;
+  $("#batchTplSelect").innerHTML = opts;
+}
+
+async function saveTemplate(name, doc) {
+  if (!doc) return setStatus("Place fields on a document first.", true);
+  const clean = name.trim();
+  if (!clean) return setStatus("Name the template.", true);
+  await invoke("tpl_save", { name: clean, json: JSON.stringify({ name: clean, fields: doc.fields }) });
+  await loadTemplateNames();
+  setStatus(`Template “${clean}” saved.`);
+}
+
+// Applies a saved layout to a document. Field ids are regenerated so they stay unique.
+async function applyTemplate(name, doc) {
+  if (!doc) return setStatus("Open a document first.", true);
+  if (!name) return setStatus("No template selected.", true);
+  const json = JSON.parse(await invoke("tpl_load", { name }));
+  doc.fields = json.fields.map((f) => ({ ...f, id: newId() }));
+  doc.values = {};
+}
+
+// ---------------------------------------------------------------- verify
+async function verifyPick() {
+  const path = await openDialog({ multiple: false, filters: [{ name: "PDF", extensions: ["pdf"] }] });
+  if (!path) return;
+  const box = $("#verifyResult");
+  try {
+    const r = await invoke("verify_pdf", { pdfPath: path });
+    const line = (ok, text) => `<div class="line"><span class="${ok ? "yes" : "no"}">${ok ? "✓" : "✗"}</span> ${text}</div>`;
+    box.innerHTML = `
+      <div><strong>${esc(baseName(path))}</strong></div>
+      ${line(r.hashMatches, r.hashMatches ? "The file matches its seal. It has not changed since it was signed." : "The file does not match its seal. It was changed after signing.")}
+      ${line(r.signatureValid, r.signatureValid ? "The seal signature is valid." : "The seal signature is invalid.")}
+      ${r.trusted
+        ? `<div class="line"><span class="yes">✓</span> Sealed by this Signy installation.</div>`
+        : `<div class="line"><span class="warn">!</span> Sealed with a different key. Check who issued the seal.</div>`}
+      <div class="muted">Signed ${esc(new Date(r.signedAt).toLocaleString())} by ${esc(r.signers.join(", ") || "unknown")}</div>
+      <div class="muted">Key ${esc(r.publicKey)}</div>`;
+  } catch (err) {
+    box.innerHTML = `<div class="line"><span class="no">✗</span> ${esc(String(err))}</div>`;
+  }
+}
+
+// ---------------------------------------------------------------- wiring
+function setMode(mode) {
+  const previous = S.mode;
+  S.mode = mode;
+  $$(".tab").forEach((t) => {
+    const on = t.dataset.mode === mode;
+    t.classList.toggle("active", on);
+    t.setAttribute("aria-selected", String(on));
+  });
+  $("#view-sign").classList.toggle("hidden", !(mode === "single" || mode === "multiple"));
+  $("#view-batch").classList.toggle("hidden", mode !== "batch");
+  $("#view-signatures").classList.toggle("hidden", mode !== "signatures");
+  $("#view-verify").classList.toggle("hidden", mode !== "verify");
+  if (mode === "single" && S.docs.length > 1) {
+    S.docs = [curDoc() || S.docs[0]];
+    S.active = 0;
+    setActiveDoc(0);
+  }
+  if (mode === "signatures") renderSignatures();
+  if (previous !== mode && mode === "batch") renderBatch();
+}
+
+$$(".tab").forEach((t) => (t.onclick = () => setMode(t.dataset.mode)));
+
+// Sign workspace
+$("#btnAddFiles").onclick = async () => {
+  const picked = await openDialog({ multiple: S.mode !== "single", filters: [{ name: "PDF", extensions: ["pdf"] }] });
+  if (picked) await addDocs(Array.isArray(picked) ? picked : [picked]);
+};
+$("#btnAddFolder").onclick = async () => {
+  const folder = await openDialog({ directory: true, multiple: false });
+  if (!folder) return;
+  const paths = await invoke("list_pdfs", { folder });
+  if (!paths.length) return setStatus("No PDFs in that folder.", true);
+  await addDocs(S.mode === "single" ? paths.slice(0, 1) : paths);
+};
+$("#docList").onclick = (e) => {
+  const rm = e.target.closest("[data-rm]");
+  if (rm) {
+    S.docs.splice(+rm.dataset.rm, 1);
+    setActiveDoc(Math.max(0, Math.min(S.active, S.docs.length - 1)));
+    return;
+  }
+  const li = e.target.closest("li[data-i]");
+  if (li) setActiveDoc(+li.dataset.i);
+};
+$$("#view-sign .tool").forEach((b) => (b.onclick = () => {
+  if (!curDoc()) return setStatus("Add a PDF first.", true);
+  signViewer.setTool(signViewer.tool === b.dataset.tool ? null : b.dataset.tool);
+  renderToolButtons();
+}));
+$$("#view-batch .tool").forEach((b) => (b.onclick = () => {
+  if (!B.tpl) return setStatus("Choose a template PDF first.", true);
+  batchViewer.setTool(batchViewer.tool === b.dataset.tool ? null : b.dataset.tool);
+  renderToolButtons();
+}));
+$("#btnPrev").onclick = () => signViewer.goto(signViewer.cur - 1);
+$("#btnNext").onclick = () => signViewer.goto(signViewer.cur + 1);
+$("#btnZoomIn").onclick = () => signViewer.setZoom(signViewer.zoom + 0.2);
+$("#btnZoomOut").onclick = () => signViewer.setZoom(signViewer.zoom - 0.2);
+$("#bPrev").onclick = () => batchViewer.goto(batchViewer.cur - 1);
+$("#bNext").onclick = () => batchViewer.goto(batchViewer.cur + 1);
+$("#bZoomIn").onclick = () => batchViewer.setZoom(batchViewer.zoom + 0.2);
+$("#bZoomOut").onclick = () => batchViewer.setZoom(batchViewer.zoom - 0.2);
+
+$("#btnOutDir").onclick = async () => {
+  S.outDir = (await pickFolder()) || S.outDir;
+  $("#outDir").value = S.outDir || "";
+};
+$("#btnAddSigner").onclick = () => {
+  const name = `Signer ${S.signers.length + 1}`;
+  S.signers.push(name);
+  S.signer = name;
+  renderSign();
+};
+$("#signerSelect").onchange = (e) => {
+  S.signer = e.target.value;
+  renderSign();
+};
+$("#signerName").onchange = (e) => {
+  const next = e.target.value.trim();
+  const prev = S.signer;
+  if (!next || (next !== prev && S.signers.includes(next))) return renderSigners();
+  S.signers = S.signers.map((s) => (s === prev ? next : s));
+  for (const doc of S.docs) for (const f of doc.fields) if (f.signer === prev) f.signer = next;
+  if (S.captured[prev]) {
+    S.captured[next] = S.captured[prev];
+    delete S.captured[prev];
+  }
+  S.signer = next;
+  renderSign();
+};
+$("#btnFinish").onclick = finishSign;
+$("#btnTplSave").onclick = () => saveTemplate($("#tplName").value, curDoc());
+$("#btnTplLoad").onclick = async () => {
+  try {
+    await applyTemplate($("#tplSelect").value, curDoc());
+    await signViewer.load(curDoc());
+    renderSign();
+    setStatus("Template applied.");
+  } catch (err) {
+    setStatus(String(err), true);
+  }
+};
+
+// Batch workspace
+$("#btnBatchTemplate").onclick = async () => {
+  const path = await openDialog({ multiple: false, filters: [{ name: "PDF", extensions: ["pdf"] }] });
+  if (path) await setBatchTemplate(await openPdf(path));
+};
+$("#btnBatchFiles").onclick = async () => {
+  const picked = await openDialog({ multiple: true, filters: [{ name: "PDF", extensions: ["pdf"] }] });
+  if (picked) B.inputs.push(...(Array.isArray(picked) ? picked : [picked]));
+  renderBatch();
+};
+$("#btnBatchFolder").onclick = async () => {
+  const folder = await openDialog({ directory: true, multiple: false });
+  if (!folder) return;
+  B.inputs.push(...(await invoke("list_pdfs", { folder })));
+  renderBatch();
+};
+$("#btnCsv").onclick = async () => {
+  const path = await openDialog({ multiple: false, filters: [{ name: "CSV", extensions: ["csv"] }] });
+  if (!path) return;
+  try {
+    const data = await invoke("read_csv", { path });
+    B.headers = data.headers;
+    B.rows = data.rows;
+    $("#csvPath").value = path;
+    renderBatch();
+  } catch (err) {
+    setStatus(String(err), true);
+  }
+};
+$("#btnBatchOut").onclick = async () => {
+  B.outDir = (await pickFolder()) || B.outDir;
+  $("#batchOut").value = B.outDir || "";
+};
+$("#btnBatchPick").onclick = () => {
+  const hasSignature = B.tpl?.fields.some((f) => f.kind === "signature");
+  const kind = hasSignature || !B.tpl?.fields.some((f) => f.kind === "initials") ? "signature" : "initials";
+  openPicker(kind, B.signer, (sel) => {
+    B.captured[kind] = sel;
+    renderBatch();
+  });
+};
+$("#btnBatchRun").onclick = runBatch;
+$("#btnBatchTplSave").onclick = () => saveTemplate($("#batchTplName").value, B.tpl);
+$("#btnBatchTplLoad").onclick = async () => {
+  try {
+    await applyTemplate($("#batchTplSelect").value, B.tpl);
+    await batchViewer.load(B.tpl);
+    renderBatch();
+    setStatus("Template applied.");
+  } catch (err) {
+    setStatus(String(err), true);
+  }
+};
+
+// Picker dialog
+$$("[data-ptab]").forEach((b) => (b.onclick = (e) => {
+  e.preventDefault();
+  pick.tab = b.dataset.ptab;
+  renderPickTab();
+}));
+$("#pickCancel").onclick = () => dlg.close();
+$("#pickUse").onclick = (e) => {
+  e.preventDefault();
+  confirmPick();
+};
+
+// Library tab
+$("#btnSaveDrawn").onclick = saveFromCreator;
+$("#btnUpload").onclick = async () => {
+  const path = await openDialog({ multiple: false, filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg"] }] });
+  if (!path) return;
+  try {
+    await invoke("sig_upload", { path, name: stem(path), kind: $("#newSigKind").value, removeWhite: $("#uploadWhite").checked });
+    await loadLibrary();
+    setStatus(`Uploaded ${baseName(path)} to your library.`);
+  } catch (err) {
+    setStatus(String(err), true);
+  }
+};
+$("#btnVerifyPick").onclick = verifyPick;
+
+// Keyboard: Delete removes the selected field, Escape leaves the placement tool.
+document.addEventListener("keydown", (e) => {
+  if (e.target.closest("input, textarea, select")) return;
+  if (e.key === "Delete" || e.key === "Backspace") {
+    if (S.mode === "batch") batchViewer.removeSelected();
+    else if (S.mode === "single" || S.mode === "multiple") signViewer.removeSelected();
+  }
+  if (e.key === "Escape") {
+    signViewer.setTool(null);
+    batchViewer.setTool(null);
+    renderToolButtons();
+  }
+});
+
+// Startup
+(async function init() {
+  renderSign();
+  renderBatch();
+  if (!T) return;
+  try {
+    await loadLibrary();
+    await loadTemplateNames();
+    setStatus("Ready. Your files stay on this computer.");
+  } catch (err) {
+    setStatus(`Startup problem: ${err}`, true);
+  }
+})();

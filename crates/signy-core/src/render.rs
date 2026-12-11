@@ -1,0 +1,307 @@
+//! Drawing onto existing PDF pages: page geometry, image XObjects, text through
+//! the embedded font, and the content-stream plumbing that places them.
+
+use crate::error::SignyError;
+use crate::fields::{Field, FieldValue, Values};
+use crate::font::{resource_name, Fonts, Layout};
+use std::collections::BTreeSet;
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+use std::collections::BTreeMap;
+
+/// Geometry of a page as the viewer shows it.
+#[derive(Debug, Clone, Copy)]
+pub struct PageGeom {
+    /// MediaBox origin and size in user space.
+    pub x0: f64,
+    pub y0: f64,
+    pub w: f64,
+    pub h: f64,
+    /// Clockwise /Rotate, normalised to 0, 90, 180 or 270.
+    pub rotate: i64,
+}
+
+impl PageGeom {
+    /// Size of the page as displayed (swapped for 90/270).
+    pub fn display_size(&self) -> (f64, f64) {
+        if self.rotate == 90 || self.rotate == 270 {
+            (self.h, self.w)
+        } else {
+            (self.w, self.h)
+        }
+    }
+
+    /// Maps a point in display space (origin bottom-left, as in PDF) to user space.
+    pub fn display_to_user(&self, x: f64, y: f64) -> (f64, f64) {
+        let (w, h) = (self.w, self.h);
+        let (rx, ry) = match self.rotate {
+            90 => (w - y, x),
+            180 => (w - x, h - y),
+            270 => (y, h - x),
+            _ => (x, y),
+        };
+        (self.x0 + rx, self.y0 + ry)
+    }
+
+    /// Affine matrix [a b c d e f] that maps display space to user space.
+    pub fn display_matrix(&self) -> [f64; 6] {
+        let o = self.display_to_user(0.0, 0.0);
+        let ex = self.display_to_user(1.0, 0.0);
+        let ey = self.display_to_user(0.0, 1.0);
+        [ex.0 - o.0, ex.1 - o.1, ey.0 - o.0, ey.1 - o.1, o.0, o.1]
+    }
+}
+
+fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Option<&'a Object> {
+    let mut node = page;
+    for _ in 0..64 {
+        let dict = doc.get_dictionary(node).ok()?;
+        if let Ok(obj) = dict.get(key) {
+            return Some(obj);
+        }
+        node = dict.get(b"Parent").ok()?.as_reference().ok()?;
+    }
+    None
+}
+
+fn number(obj: &Object) -> Option<f64> {
+    match obj {
+        Object::Integer(i) => Some(*i as f64),
+        Object::Real(r) => Some(*r as f64),
+        _ => None,
+    }
+}
+
+/// Reads MediaBox and Rotate for a page, following the page tree for inherited values.
+pub fn page_geometry(doc: &Document, page: ObjectId) -> Result<PageGeom, SignyError> {
+    let mut mb = [0.0, 0.0, 612.0, 792.0];
+    if let Some(Object::Array(arr)) = inherited(doc, page, b"MediaBox") {
+        let vals: Vec<f64> = arr.iter().filter_map(number).collect();
+        if vals.len() == 4 {
+            mb = [vals[0], vals[1], vals[2], vals[3]];
+        }
+    }
+    let rotate = inherited(doc, page, b"Rotate").and_then(number).unwrap_or(0.0) as i64;
+    let rotate = rotate.rem_euclid(360) / 90 * 90;
+    let (x0, y0) = (mb[0].min(mb[2]), mb[1].min(mb[3]));
+    let w = (mb[2] - mb[0]).abs();
+    let h = (mb[3] - mb[1]).abs();
+    if w <= 0.0 || h <= 0.0 {
+        return Err(SignyError::Pdf("page has an empty MediaBox".into()));
+    }
+    Ok(PageGeom { x0, y0, w, h, rotate })
+}
+
+/// A decoded image split into RGB and alpha planes.
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    pub alpha: Option<Vec<u8>>,
+}
+
+pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, SignyError> {
+    let img = image::load_from_memory(bytes).map_err(|e| SignyError::Image(e.to_string()))?.to_rgba8();
+    let (width, height) = img.dimensions();
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    let mut alpha = Vec::with_capacity((width * height) as usize);
+    let mut opaque = true;
+    for px in img.pixels() {
+        rgb.extend_from_slice(&px.0[..3]);
+        alpha.push(px.0[3]);
+        opaque &= px.0[3] == 255;
+    }
+    Ok(DecodedImage { width, height, rgb, alpha: if opaque { None } else { Some(alpha) } })
+}
+
+/// Embeds a decoded image as an image XObject (with SMask when it has transparency).
+pub fn add_image(doc: &mut Document, img: DecodedImage) -> ObjectId {
+    let smask = img.alpha.map(|alpha| {
+        let mut d = Dictionary::new();
+        d.set("Type", Object::Name(b"XObject".to_vec()));
+        d.set("Subtype", Object::Name(b"Image".to_vec()));
+        d.set("Width", img.width as i64);
+        d.set("Height", img.height as i64);
+        d.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+        d.set("BitsPerComponent", 8i64);
+        let mut s = Stream::new(d, alpha);
+        let _ = s.compress();
+        doc.add_object(Object::Stream(s))
+    });
+    let mut d = Dictionary::new();
+    d.set("Type", Object::Name(b"XObject".to_vec()));
+    d.set("Subtype", Object::Name(b"Image".to_vec()));
+    d.set("Width", img.width as i64);
+    d.set("Height", img.height as i64);
+    d.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+    d.set("BitsPerComponent", 8i64);
+    if let Some(id) = smask {
+        d.set("SMask", Object::Reference(id));
+    }
+    let mut s = Stream::new(d, img.rgb);
+    let _ = s.compress();
+    doc.add_object(Object::Stream(s))
+}
+
+fn resolve_dict(doc: &Document, obj: Option<&Object>) -> Dictionary {
+    match obj {
+        Some(Object::Reference(id)) => doc.get_dictionary(*id).cloned().unwrap_or_default(),
+        Some(Object::Dictionary(d)) => d.clone(),
+        _ => Dictionary::new(),
+    }
+}
+
+fn new_stream(doc: &mut Document, ops: Vec<u8>) -> ObjectId {
+    let mut s = Stream::new(Dictionary::new(), ops);
+    let _ = s.compress();
+    doc.add_object(Object::Stream(s))
+}
+
+/// Appends `ops` to a page's content, wrapped so the page's own graphics state
+/// is restored first, and merges the given resources into the page.
+pub fn append_content(
+    doc: &mut Document,
+    page: ObjectId,
+    ops: Vec<u8>,
+    xobjects: &[(String, ObjectId)],
+    fonts: &[(String, ObjectId)],
+) -> Result<(), SignyError> {
+    let old = doc.get_page_contents(page);
+    let mut res = {
+        let (dict, ids) = doc.get_page_resources(page).map_err(|e| SignyError::Pdf(e.to_string()))?;
+        match dict {
+            Some(d) => d.clone(),
+            None => ids.first().and_then(|id| doc.get_dictionary(*id).ok()).cloned().unwrap_or_default(),
+        }
+    };
+    let mut xo = resolve_dict(doc, res.get(b"XObject").ok());
+    for (name, id) in xobjects {
+        xo.set(name.as_bytes().to_vec(), Object::Reference(*id));
+    }
+    let mut fo = resolve_dict(doc, res.get(b"Font").ok());
+    for (name, id) in fonts {
+        fo.set(name.as_bytes().to_vec(), Object::Reference(*id));
+    }
+    res.set("XObject", Object::Dictionary(xo));
+    res.set("Font", Object::Dictionary(fo));
+
+    let q_id = new_stream(doc, b"q\n".to_vec());
+    let big_q_id = new_stream(doc, b"\nQ\n".to_vec());
+    let ours_id = new_stream(doc, ops);
+
+    let mut contents = vec![Object::Reference(q_id)];
+    contents.extend(old.into_iter().map(Object::Reference));
+    contents.push(Object::Reference(big_q_id));
+    contents.push(Object::Reference(ours_id));
+
+    let page_dict = doc.get_dictionary_mut(page).map_err(|e| SignyError::Pdf(e.to_string()))?;
+    page_dict.set("Contents", Object::Array(contents));
+    page_dict.set("Resources", Object::Dictionary(res));
+    Ok(())
+}
+
+/// Writes shaped glyphs with absolute positions. `x`, `y` is the layout origin in display space.
+pub fn glyph_ops(out: &mut Vec<u8>, layout: &Layout, x: f64, y: f64, size: f64) {
+    let mut current: Option<usize> = None;
+    for g in &layout.glyphs {
+        if current != Some(g.src) {
+            if current.is_some() {
+                out.extend_from_slice(b"ET\n");
+            }
+            out.extend_from_slice(format!("BT /{} {:.2} Tf\n", resource_name(g.src), size).as_bytes());
+            current = Some(g.src);
+        }
+        out.extend_from_slice(format!("1 0 0 1 {:.3} {:.3} Tm <{:04X}> Tj\n", x + g.x * size, y + g.y * size, g.gid).as_bytes());
+    }
+    if current.is_some() {
+        out.extend_from_slice(b"ET\n");
+    }
+}
+
+/// Draws one field in display space. `image_name` and `image_size` are set for signature images.
+fn draw_field(
+    out: &mut Vec<u8>,
+    fonts: &mut Fonts,
+    rect: (f64, f64, f64, f64),
+    value: &FieldValue,
+    image: Option<(&str, f64, f64)>,
+    sources: &mut BTreeSet<usize>,
+) -> Result<(), SignyError> {
+    let (x0, y0, x1, y1) = rect;
+    let (w, h) = (x1 - x0, y1 - y0);
+    match value {
+        FieldValue::Image { .. } => {
+            if let Some((name, iw, ih)) = image {
+                // Fit the image to the box, keeping its aspect ratio, and centre it.
+                let pad = 2.0;
+                let scale = ((w - 2.0 * pad) / iw).min((h - 2.0 * pad) / ih).max(0.0);
+                let (dw, dh) = (iw * scale, ih * scale);
+                let (dx, dy) = (x0 + (w - dw) / 2.0, y0 + (h - dh) / 2.0);
+                out.extend_from_slice(format!("q {:.3} 0 0 {:.3} {:.3} {:.3} cm /{} Do Q\n", dw, dh, dx, dy, name).as_bytes());
+            }
+        }
+        FieldValue::Text { value } => {
+            let layout = fonts.layout(value)?;
+            if layout.glyphs.is_empty() {
+                return Ok(());
+            }
+            let em = layout.width.max(0.01);
+            let size = (h * 0.6).min(14.0).min((w - 4.0) / em).max(4.0);
+            let baseline = y0 + h / 2.0 - size * 0.36;
+            glyph_ops(out, &layout, x0 + 2.0, baseline, size);
+            sources.extend(layout.sources());
+        }
+        FieldValue::Checkbox { checked } => {
+            out.extend_from_slice(format!("q 0.8 w {:.3} {:.3} {:.3} {:.3} re S Q\n", x0 + 1.0, y0 + 1.0, w - 2.0, h - 2.0).as_bytes());
+            if *checked {
+                let i = 3.0_f64.min(w / 4.0).min(h / 4.0);
+                out.extend_from_slice(
+                    format!(
+                        "q 1.5 w {:.3} {:.3} m {:.3} {:.3} l S {:.3} {:.3} m {:.3} {:.3} l S Q\n",
+                        x0 + i, y0 + i, x1 - i, y1 - i, x0 + i, y1 - i, x1 - i, y0 + i
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Places every filled field onto its page. Fields without a value are left blank.
+pub fn place_fields(doc: &mut Document, fields: &[Field], values: &Values, fonts: &mut Fonts) -> Result<(), SignyError> {
+    let pages = doc.get_pages();
+    let mut by_page: BTreeMap<u32, Vec<&Field>> = BTreeMap::new();
+    for f in fields {
+        if values.contains_key(&f.id) {
+            by_page.entry(f.page).or_default().push(f);
+        }
+    }
+    for (page_index, page_fields) in by_page {
+        let page_id = *pages.get(&(page_index + 1)).ok_or_else(|| SignyError::Pdf(format!("page {} not found", page_index)))?;
+        let geom = page_geometry(doc, page_id)?;
+        let (wd, hd) = geom.display_size();
+        let m = geom.display_matrix();
+
+        let mut ops = Vec::new();
+        ops.extend_from_slice(format!("q {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} cm\n", m[0], m[1], m[2], m[3], m[4], m[5]).as_bytes());
+        let mut xobjects = Vec::new();
+        let mut sources = BTreeSet::new();
+        for (i, f) in page_fields.iter().enumerate() {
+            let value = &values[&f.id];
+            let rect = (f.x * wd, (1.0 - f.y - f.h) * hd, (f.x + f.w) * wd, (1.0 - f.y) * hd);
+            let mut image = None;
+            if let FieldValue::Image { data } = value {
+                let img = decode_image(&crate::decode_base64(data)?)?;
+                let name = format!("SgyI{}", i);
+                let (iw, ih) = (img.width as f64, img.height as f64);
+                xobjects.push((name.clone(), add_image(doc, img)));
+                image = Some((name, iw, ih));
+            }
+            draw_field(&mut ops, fonts, rect, value, image.as_ref().map(|(n, w, h)| (n.as_str(), *w, *h)), &mut sources)?;
+        }
+        ops.extend_from_slice(b"Q\n");
+        let fonts_used: Vec<(String, lopdf::ObjectId)> = sources.iter().map(|s| (resource_name(*s), fonts.id(*s))).collect();
+        append_content(doc, page_id, ops, &xobjects, &fonts_used)?;
+    }
+    Ok(())
+}

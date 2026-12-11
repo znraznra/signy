@@ -1,0 +1,27 @@
+[package]
+name = "signy-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+csv = "1.4.0"
+ed25519-dalek = { version = "2.1.1", features = ["rand_core", "std"], default-features = false }
+getrandom = "0.3"
+hex = "0.4.3"
+image = { version = "0.25.6", default-features = false, features = ["png", "jpeg"] }
+lopdf = "0.48"
+rustybuzz = "0.20.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+subsetter = "0.2.6"
+thiserror = "2.0.21"
+tiny-skia = { version = "0.12.0", features = ["png-format"] }
+ttf-parser = "0.25.1"
+unicode-bidi = "0.3.18"
+
+[dev-dependencies]
+tempfile = "3.27.0"
