@@ -4,7 +4,9 @@ use crate::library::{Library, SavedSignature, SavedSignatureView, SigKind, MAX_U
 use serde::{Deserialize, Serialize};
 use signy_core::batch::{self, Row};
 use signy_core::fields::{Field, Values};
+use signy_core::pades::{self, Digital, Level, SignatureReport};
 use signy_core::seal::{self, Seal};
+use signy_core::wincrypt::{self, CertInfo, Identity};
 use signy_core::{decode_base64, sign_document, SignRequest};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -157,6 +159,42 @@ pub fn reveal_path(path: String) -> CmdResult<()> {
         .map_err(|e| e.to_string())
 }
 
+// ---------- certificates ----------
+
+/// Certificates in the Windows personal store that can sign, including smart cards and USB tokens.
+#[tauri::command]
+pub fn cert_list() -> CmdResult<Vec<CertInfo>> {
+    wincrypt::list_store("MY").map_err(|e| e.to_string())
+}
+
+/// The certificate chosen for a digital signature. Deliberately not `Debug`: it carries a password.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DigitalRequest {
+    /// "file" for a .p12 / .pfx file, "store" for the Windows certificate store.
+    source: String,
+    path: Option<String>,
+    password: Option<String>,
+    thumbprint: Option<String>,
+    level: Level,
+    tsa_url: Option<String>,
+}
+
+impl DigitalRequest {
+    fn identity(&self) -> CmdResult<Identity> {
+        match self.source.as_str() {
+            "file" => {
+                let path = self.path.as_deref().ok_or("choose a certificate file")?;
+                let bytes = std::fs::read(path).map_err(|e| format!("cannot read the certificate file: {e}"))?;
+                Identity::from_pkcs12(&bytes, self.password.as_deref().unwrap_or(""))
+            }
+            "store" => Identity::from_store("MY", self.thumbprint.as_deref().ok_or("choose a certificate")?),
+            _ => return Err("unknown certificate source".into()),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
 // ---------- signing ----------
 
 #[derive(Deserialize)]
@@ -177,6 +215,8 @@ pub struct SignDocsRequest {
     pub signers: Vec<String>,
     pub output_dir: String,
     pub append_certificate: bool,
+    #[serde(default)]
+    pub digital: Option<DigitalRequest>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +232,8 @@ pub struct BatchRequest {
     pub append_certificate: bool,
     #[serde(default)]
     pub signature_ids: Vec<String>,
+    #[serde(default)]
+    pub digital: Option<DigitalRequest>,
 }
 
 #[derive(Serialize, Clone)]
@@ -199,8 +241,9 @@ pub struct BatchRequest {
 pub struct JobResult {
     pub input: String,
     pub output: Option<String>,
-    pub seal_file: Option<String>,
     pub error: Option<String>,
+    /// Something to know about a file that was signed.
+    pub note: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -220,7 +263,7 @@ fn unique_output(dir: &Path, stem: &str) -> PathBuf {
     (2..).map(|n| dir.join(format!("{stem}_signed ({n}).pdf"))).find(|p| !p.exists()).expect("unbounded")
 }
 
-/// One document: read, sign, write the PDF and its seal beside it.
+/// One document: read, sign and write the sealed PDF.
 fn run_one(
     input: &str,
     fields: &[Field],
@@ -228,8 +271,9 @@ fn run_one(
     signers: &[String],
     output_dir: &Path,
     append_certificate: bool,
+    digital: Option<&Digital>,
     key: &ed25519_dalek::SigningKey,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, Vec<String>), String> {
     let pdf = std::fs::read(input).map_err(|e| format!("cannot read file: {e}"))?;
     let file_name = Path::new(input).file_name().and_then(|n| n.to_str()).unwrap_or("document.pdf").to_string();
     let stem = Path::new(input).file_stem().and_then(|n| n.to_str()).unwrap_or("document").to_string();
@@ -241,17 +285,12 @@ fn run_one(
         signers,
         append_certificate,
         signed_at: chrono::Utc::now(),
+        digital,
     };
     let signed = sign_document(&req, key).map_err(|e| e.to_string())?;
     let out = unique_output(output_dir, &stem);
     std::fs::write(&out, &signed.pdf).map_err(|e| format!("cannot write output: {e}"))?;
-    let seal_path = PathBuf::from(format!("{}.seal.json", out.to_string_lossy()));
-    let json = serde_json::to_vec_pretty(&signed.seal).map_err(|e| e.to_string())?;
-    if let Err(e) = std::fs::write(&seal_path, json) {
-        let _ = std::fs::remove_file(&out); // never leave a signed PDF without its seal
-        return Err(format!("cannot write seal: {e}"));
-    }
-    Ok((out, seal_path))
+    Ok((out, signed.notes))
 }
 
 /// Input path, fields, values and the library signatures used.
@@ -263,16 +302,29 @@ fn run_jobs(
     signers: Vec<String>,
     output_dir: String,
     append_certificate: bool,
+    digital: Option<DigitalRequest>,
 ) -> CmdResult<Vec<JobResult>> {
+    // Loaded once, before any file is touched, so a wrong password stops everything.
+    let identity = digital.as_ref().map(DigitalRequest::identity).transpose()?;
+    let digital = digital.as_ref().zip(identity.as_ref()).map(|(request, identity)| Digital {
+        identity,
+        level: request.level,
+        timestamp_url: request.tsa_url.as_deref(),
+    });
+    let signers = match &digital {
+        Some(d) if signers.is_empty() => vec![d.identity.info().subject],
+        _ => signers,
+    };
     let key = app.state::<AppState>().library.lock().map_err(|_| "library is busy")?.sealing_key()?;
     std::fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
     let total = jobs.len();
     let mut results = Vec::with_capacity(total);
     for (i, (input, fields, values, signature_ids)) in jobs.into_iter().enumerate() {
         let _ = app.emit("sign-progress", Progress { done: i, total, current: input.clone() });
-        let outcome = run_one(&input, &fields, &values, &signers, Path::new(&output_dir), append_certificate, &key);
+        let dir = Path::new(&output_dir);
+        let outcome = run_one(&input, &fields, &values, &signers, dir, append_certificate, digital.as_ref(), &key);
         match outcome {
-            Ok((out, seal_path)) => {
+            Ok((out, notes)) => {
                 if let Ok(lib) = app.state::<AppState>().library.lock() {
                     for id in &signature_ids {
                         let _ = lib.record_use(id);
@@ -281,11 +333,11 @@ fn run_jobs(
                 results.push(JobResult {
                     input,
                     output: Some(out.to_string_lossy().into_owned()),
-                    seal_file: Some(seal_path.to_string_lossy().into_owned()),
                     error: None,
+                    note: (!notes.is_empty()).then(|| notes.join(" ")),
                 });
             }
-            Err(e) => results.push(JobResult { input, output: None, seal_file: None, error: Some(e) }),
+            Err(e) => results.push(JobResult { input, output: None, error: Some(e), note: None }),
         }
     }
     let _ = app.emit("sign-progress", Progress { done: total, total, current: String::new() });
@@ -300,9 +352,11 @@ pub async fn sign_documents(app: AppHandle, req: SignDocsRequest) -> CmdResult<V
     }
     let jobs = req.documents.into_iter().map(|d| (d.input, d.fields, d.values, d.signature_ids)).collect();
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || run_jobs(&app2, jobs, req.signers, req.output_dir, req.append_certificate))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        run_jobs(&app2, jobs, req.signers, req.output_dir, req.append_certificate, req.digital)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Batch: one template applied to many documents, optionally with one CSV row per document.
@@ -318,41 +372,74 @@ pub async fn batch_sign(app: AppHandle, req: BatchRequest) -> CmdResult<Vec<JobR
         })
         .collect();
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || run_jobs(&app2, jobs, req.signers, req.output_dir, req.append_certificate))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        run_jobs(&app2, jobs, req.signers, req.output_dir, req.append_certificate, req.digital)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------- verification ----------
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VerifyResult {
+pub struct SealResult {
     pub hash_matches: bool,
     pub signature_valid: bool,
     /// True when the seal was made by this installation's key.
     pub trusted: bool,
+    pub certificate_added: bool,
     pub public_key: String,
     pub signed_at: String,
     pub signers: Vec<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyResult {
+    /// The Signy seal, when there is one.
+    pub seal: Option<SealResult>,
+    pub seal_error: Option<String>,
+    /// Digital signatures inside the PDF, oldest first.
+    pub signatures: Vec<SignatureReport>,
+    pub signature_error: Option<String>,
+}
+
+/// The seal inside the PDF, or the `.seal.json` file earlier builds wrote beside it.
+fn find_seal(pdf: &[u8], pdf_path: &str) -> CmdResult<Option<seal::VerifyReport>> {
+    if let Some(report) = seal::verify_embedded(pdf).map_err(|e| e.to_string())? {
+        return Ok(Some(report));
+    }
+    let Ok(text) = std::fs::read_to_string(format!("{pdf_path}.seal.json")) else { return Ok(None) };
+    let seal: Seal = serde_json::from_str(&text).map_err(|e| format!("seal file is damaged: {e}"))?;
+    seal::verify(pdf, &seal).map(Some).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn verify_pdf(state: State<'_, AppState>, pdf_path: String) -> CmdResult<VerifyResult> {
-    let seal_path = format!("{}.seal.json", pdf_path);
-    let seal_text = std::fs::read_to_string(&seal_path).map_err(|_| "no seal file next to this PDF")?;
-    let seal: Seal = serde_json::from_str(&seal_text).map_err(|e| format!("seal file is damaged: {e}"))?;
     let pdf = std::fs::read(&pdf_path).map_err(|e| e.to_string())?;
-    let report = seal::verify(&pdf, &seal).map_err(|e| e.to_string())?;
-    let ours = hex::encode(lock(&state)?.sealing_key()?.verifying_key().to_bytes());
-    Ok(VerifyResult {
-        hash_matches: report.hash_matches,
-        signature_valid: report.signature_valid,
-        trusted: report.public_key == ours,
-        public_key: report.public_key,
-        signed_at: report.signed_at,
-        signers: report.signers,
-    })
+    let mut result = VerifyResult { seal: None, seal_error: None, signatures: Vec::new(), signature_error: None };
+    match pades::verify(&pdf) {
+        Ok(found) => result.signatures = found,
+        Err(e) => result.signature_error = Some(e.to_string()),
+    }
+    match find_seal(&pdf, &pdf_path) {
+        Ok(Some(report)) => {
+            let ours = hex::encode(lock(&state)?.sealing_key()?.verifying_key().to_bytes());
+            result.seal = Some(SealResult {
+                hash_matches: report.hash_matches,
+                signature_valid: report.signature_valid,
+                trusted: report.public_key == ours,
+                certificate_added: report.certificate_added,
+                public_key: report.public_key,
+                signed_at: report.signed_at,
+                signers: report.signers,
+            });
+        }
+        Ok(None) => {}
+        Err(e) => result.seal_error = Some(e),
+    }
+    Ok(result)
 }
 
 #[tauri::command]

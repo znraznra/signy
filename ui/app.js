@@ -661,6 +661,132 @@ async function addDocs(paths) {
   setStatus(`${added} document${added > 1 ? "s" : ""} added.${failed ? ` ${failed} could not be opened.` : ""}`, failed > 0);
 }
 
+// ---------------------------------------------------------------- digital signature (PAdES)
+const LEVELS = [
+  ["B-B", "B-B: signature only, works offline"],
+  ["B-T", "B-T: adds a trusted timestamp"],
+  ["B-LT", "B-LT: adds proof for checking later"],
+  ["B-LTA", "B-LTA: adds an archive timestamp"],
+];
+const TSA_KEY = "signy.timestampServer"; // an address only, never a password
+
+// Asks every time. Resolves to null when cancelled.
+function askPassword(fileName) {
+  const dialog = $("#passDialog");
+  const input = $("#passInput");
+  $("#passFile").textContent = fileName;
+  input.value = "";
+  dialog.returnValue = "";
+  dialog.showModal();
+  input.focus();
+  return new Promise((resolve) => {
+    dialog.addEventListener(
+      "close",
+      () => {
+        const value = dialog.returnValue === "ok" ? input.value : null;
+        input.value = "";
+        resolve(value);
+      },
+      { once: true }
+    );
+  });
+}
+
+// One set of certificate controls, used by both signing screens.
+function digitalControls(host) {
+  host.innerHTML = `
+    <h2>Digital signature</h2>
+    <select class="input" data-d="source" aria-label="Digital signature certificate">
+      <option value="">None, seal only</option>
+      <option value="file">Certificate file (.p12, .pfx)</option>
+      <option value="store">Windows certificate or USB token</option>
+    </select>
+    <div class="row gap hidden" data-show="file">
+      <input class="input" data-d="path" readonly placeholder="No certificate file">
+      <button type="button" class="btn ghost" data-d="browse">Browse</button>
+    </div>
+    <div class="row gap hidden" data-show="store">
+      <select class="input" data-d="thumbprint" aria-label="Windows certificate"></select>
+      <button type="button" class="btn ghost" data-d="refresh">Refresh</button>
+    </div>
+    <p class="hint hidden" data-show="store" data-d="note"></p>
+    <div class="hidden" data-show="any">
+      <label>PAdES level
+        <select class="input" data-d="level">${LEVELS.map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select>
+      </label>
+      <div class="hidden" data-d="server">
+        <label>Timestamp server
+          <input class="input" data-d="url" type="url" placeholder="Address from your provider" autocomplete="off">
+        </label>
+        <p class="hint">Uses the internet. A fingerprint of the signature goes to this server, never the document.
+          B-LT and B-LTA also download revocation lists from the certificate issuer.</p>
+      </div>
+    </div>`;
+  const q = (name) => $(`[data-d="${name}"]`, host);
+  const source = q("source");
+  let path = "";
+
+  const sync = () => {
+    const chosen = source.value;
+    $$("[data-show]", host).forEach((el) => {
+      el.classList.toggle("hidden", el.dataset.show === "any" ? !chosen : el.dataset.show !== chosen);
+    });
+    q("server").classList.toggle("hidden", q("level").value === "B-B");
+  };
+  const loadStore = async () => {
+    const list = q("thumbprint");
+    const previous = list.value;
+    const certs = await invoke("cert_list");
+    list.innerHTML = certs
+      .map((c) => `<option value="${esc(c.thumbprint)}">${esc(c.subject)} (${esc(c.issuer)})</option>`)
+      .join("");
+    if (certs.some((c) => c.thumbprint === previous)) list.value = previous;
+    q("note").textContent = certs.length
+      ? "Windows asks for your PIN if the certificate needs one."
+      : "No signing certificate found. Plug in your token, check that its driver is installed, then Refresh.";
+  };
+
+  source.onchange = () => {
+    sync();
+    if (source.value === "store") loadStore();
+  };
+  q("level").onchange = sync;
+  q("refresh").onclick = loadStore;
+  q("browse").onclick = async () => {
+    const picked = await openDialog({ multiple: false, filters: [{ name: "Certificate", extensions: ["p12", "pfx"] }] });
+    if (picked) q("path").value = path = picked;
+  };
+  q("url").value = localStorage.getItem(TSA_KEY) ?? "";
+  q("url").onchange = () => {
+    const url = q("url").value.trim();
+    localStorage.setItem(TSA_KEY, url);
+    $$('.digital [data-d="url"]').forEach((input) => (input.value = url)); // both signing screens
+  };
+
+  return {
+    chosen: () => source.value !== "",
+    // What is still missing, or "" when ready.
+    problem() {
+      if (!source.value) return "";
+      if (source.value === "file" && !path) return "Choose your certificate file.";
+      if (source.value === "store" && !q("thumbprint").value) return "Choose a certificate.";
+      const level = q("level").value;
+      return level !== "B-B" && !q("url").value.trim() ? `Level ${level} needs a timestamp server address.` : "";
+    },
+    // What to send: null for no digital signature, undefined when the user cancelled.
+    async request() {
+      if (!source.value) return null;
+      const req = { source: source.value, level: q("level").value, tsaUrl: q("url").value.trim() || null };
+      if (req.source === "store") return { ...req, thumbprint: q("thumbprint").value };
+      const password = await askPassword(baseName(path));
+      return password === null ? undefined : { ...req, path, password };
+    },
+  };
+}
+
+const signDigital = digitalControls($("#digitalSign"));
+const batchDigital = digitalControls($("#digitalBatch"));
+
 // ---------------------------------------------------------------- finishing a session
 function buildDocuments(docs, capOf) {
   const missing = [];
@@ -690,6 +816,7 @@ function renderResults(box, results) {
       r.error
         ? `<div class="res err">${esc(baseName(r.input))}<div class="path">${esc(r.error)}</div></div>`
         : `<div class="res ok">${esc(baseName(r.output))}<div class="path">${esc(r.output)}</div>
+             ${r.note ? `<div class="note">${esc(r.note)}</div>` : ""}
              <button class="chip" data-open="${esc(r.output)}">Show in folder</button></div>`
     )
     .join("");
@@ -708,12 +835,17 @@ async function finishSign() {
     renderFinishMsg();
     return setStatus(`Fill the required fields first: ${missing[0]}`, true);
   }
-  if (!payload.some((d) => Object.keys(d.values).length)) return setStatus("Nothing to sign yet.", true);
+  if (signDigital.problem()) return setStatus(signDigital.problem(), true);
+  // A certificate signature needs no fields.
+  if (!signDigital.chosen() && !payload.some((d) => Object.keys(d.values).length)) return setStatus("Nothing to sign yet.", true);
   S.outDir ??= await pickFolder();
   if (!S.outDir) return;
   $("#outDir").value = S.outDir;
   const signers = S.signers.filter((s) => payload.some((d) => d.fields.some((f) => f.signer === s && d.values[f.id])));
+  const digital = await signDigital.request();
+  if (digital === undefined) return;
   $("#btnFinish").disabled = true;
+  setStatus("Signing…");
   try {
     const results = await invoke("sign_documents", {
       req: {
@@ -721,6 +853,7 @@ async function finishSign() {
         signers,
         outputDir: S.outDir,
         appendCertificate: $("#appendCert").checked,
+        digital,
       },
     });
     renderResults($("#results"), results);
@@ -844,7 +977,8 @@ async function runBatch() {
   if (!B.inputs.length) return setStatus("Add documents to sign.", true);
   const sigFields = B.tpl.fields.filter((f) => f.kind === "signature" || f.kind === "initials");
   if (sigFields.some((f) => !B.captured[f.kind])) return setStatus("Choose a signature for the batch first.", true);
-  if (!B.tpl.fields.length) return setStatus("Place at least one field on the template.", true);
+  if (!B.tpl.fields.length && !batchDigital.chosen()) return setStatus("Place at least one field on the template.", true);
+  if (batchDigital.problem()) return setStatus(batchDigital.problem(), true);
   B.signer = $("#batchSigner").value.trim() || "Signer 1";
   for (const f of B.tpl.fields) {
     const where = `${KIND_LABEL[f.kind]} on page ${f.page + 1}`;
@@ -876,6 +1010,8 @@ async function runBatch() {
     signer: B.signer,
     defaultValue: f.kind === "date" ? textDefault(f) : f.defaultValue,
   }));
+  const digital = await batchDigital.request();
+  if (digital === undefined) return;
   $("#batchResults").innerHTML = "";
   const progress = $("#batchProgress");
   const bar = $("#batchBar");
@@ -896,6 +1032,7 @@ async function runBatch() {
         signers: [B.signer],
         outputDir: B.outDir,
         appendCertificate: $("#batchCert").checked,
+        digital,
         signatureIds: signatureIdsFrom([Object.fromEntries(Object.entries(B.captured).filter(([kind]) => template.some((f) => f.kind === kind)))]),
       },
     });
@@ -1296,24 +1433,70 @@ async function applyTemplate(name, doc) {
 }
 
 // ---------------------------------------------------------------- verify
+const MARKS = { yes: "✓", no: "✗", warn: "!" };
+const verdict = (mark, text) => `<div class="line"><span class="${mark}">${MARKS[mark]}</span> <span>${text}</span></div>`;
+const localTime = (t) => esc(new Date(t).toLocaleString());
+
+// One digital signature or document timestamp. Says only what was really checked.
+function signatureCard(s) {
+  const what = s.kind === "timestamp" ? "Timestamp" : "Signature";
+  const title = `<h3>${what}${s.signer ? ` by ${esc(s.signer)}` : ""}</h3>`;
+  if (!s.intact) return `<div class="sigcheck">${title}${verdict("no", esc(s.error || "It could not be checked."))}</div>`;
+  const issuer = esc(s.issuer);
+  const revocation =
+    s.revocation === "revoked"
+      ? verdict("no", "The certificate has been revoked.")
+      : s.revocation === "not revoked"
+        ? verdict("yes", "Not revoked, according to the lists saved in the file.")
+        : verdict("warn", "Revocation not checked: the file carries no revocation list, and Signy does not go online to look.");
+  return `<div class="sigcheck">${title}
+    ${verdict("yes", "The signed content is intact.")}
+    ${s.coversDocument
+      ? verdict("yes", "Nothing in the document was changed or added after it.")
+      : verdict("warn", `The file was added to after this ${what.toLowerCase()}. It does not cover those additions.`)}
+    ${s.trusted
+      ? verdict("yes", `Windows on this computer trusts the issuer, ${issuer}.`)
+      : verdict("warn", `Identity not confirmed (issued by ${issuer}): ${esc(s.trustProblems.join("; "))}.`)}
+    ${revocation}
+    <div class="muted">${s.timestamped ? "Timestamped" : "Time according to the signer’s computer"}: ${s.time ? localTime(s.time) : "not stated"}${s.level ? ` · PAdES ${esc(s.level)}` : ""}</div>
+  </div>`;
+}
+
+function sealCard(r) {
+  if (r.sealError) return `<div class="sigcheck"><h3>Signy seal</h3>${verdict("no", esc(r.sealError))}</div>`;
+  const seal = r.seal;
+  if (!seal) return `<div class="muted">This PDF has no Signy seal.</div>`;
+  return `<div class="sigcheck"><h3>Signy seal</h3>
+    ${verdict(
+      seal.hashMatches ? "yes" : "no",
+      !seal.hashMatches
+        ? "The file does not match its seal. It was changed after signing."
+        : seal.certificateAdded
+          ? "The file matches its seal. Only a certificate signature was added after sealing."
+          : "The file matches its seal. It has not changed since it was signed."
+    )}
+    ${verdict(seal.signatureValid ? "yes" : "no", seal.signatureValid ? "The seal signature is valid." : "The seal signature is invalid.")}
+    ${seal.trusted ? verdict("yes", "Sealed by this Signy installation.") : verdict("warn", "Sealed with a different key. Check who issued the seal.")}
+    <div class="muted">Signed ${localTime(seal.signedAt)} by ${esc(seal.signers.join(", ") || "unknown")}</div>
+    <div class="muted key">Key ${esc(seal.publicKey)}</div>
+  </div>`;
+}
+
 async function verifyPick() {
   const path = await openDialog({ multiple: false, filters: [{ name: "PDF", extensions: ["pdf"] }] });
   if (!path) return;
   const box = $("#verifyResult");
   try {
     const r = await invoke("verify_pdf", { pdfPath: path });
-    const line = (ok, text) => `<div class="line"><span class="${ok ? "yes" : "no"}">${ok ? "✓" : "✗"}</span> ${text}</div>`;
+    const nothing = !r.signatures.length && !r.seal && !r.sealError && !r.signatureError;
     box.innerHTML = `
       <div><strong>${esc(baseName(path))}</strong></div>
-      ${line(r.hashMatches, r.hashMatches ? "The file matches its seal. It has not changed since it was signed." : "The file does not match its seal. It was changed after signing.")}
-      ${line(r.signatureValid, r.signatureValid ? "The seal signature is valid." : "The seal signature is invalid.")}
-      ${r.trusted
-        ? `<div class="line"><span class="yes">✓</span> Sealed by this Signy installation.</div>`
-        : `<div class="line"><span class="warn">!</span> Sealed with a different key. Check who issued the seal.</div>`}
-      <div class="muted">Signed ${esc(new Date(r.signedAt).toLocaleString())} by ${esc(r.signers.join(", ") || "unknown")}</div>
-      <div class="muted">Key ${esc(r.publicKey)}</div>`;
+      ${nothing ? verdict("warn", "This PDF has no digital signature and no Signy seal, so there is nothing to check.") : ""}
+      ${r.signatureError ? verdict("no", `Could not look for digital signatures: ${esc(r.signatureError)}`) : ""}
+      ${r.signatures.map(signatureCard).join("")}
+      ${nothing ? "" : sealCard(r)}`;
   } catch (err) {
-    box.innerHTML = `<div class="line"><span class="no">✗</span> ${esc(String(err))}</div>`;
+    box.innerHTML = verdict("no", esc(String(err)));
   }
 }
 

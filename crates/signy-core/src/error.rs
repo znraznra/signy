@@ -20,6 +20,8 @@ pub enum SignyError {
     MissingGlyphs(Vec<char>),
     #[error("seal error: {0}")]
     Seal(String),
+    #[error("{0}")]
+    Certificate(String),
 }
 
 fn missing_glyphs_message(chars: &[char]) -> String {

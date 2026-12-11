@@ -33,6 +33,7 @@ fn main() {
             commands::list_pdfs,
             commands::read_csv,
             commands::reveal_path,
+            commands::cert_list,
             commands::sign_documents,
             commands::batch_sign,
             commands::verify_pdf,

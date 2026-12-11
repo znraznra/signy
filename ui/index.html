@@ -8,7 +8,7 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="logo" aria-hidden="true">S</span> Signy</div>
+    <div class="brand"><img class="logo" src="icon.svg" alt=""> Signy</div>
     <nav class="tabs" role="tablist" aria-label="Modes">
       <button role="tab" data-mode="single" class="tab active">Single</button>
       <button role="tab" data-mode="multiple" class="tab">Multiple</button>
@@ -36,6 +36,7 @@
         <button id="btnOutDir" class="btn ghost">Browse</button>
       </div>
       <label class="check"><input type="checkbox" id="appendCert" checked> Add a Certificate of Completion page</label>
+      <div id="digitalSign" class="digital"></div>
       <h2>Templates</h2>
       <div class="row gap">
         <select id="tplSelect" class="input"></select>
@@ -128,6 +129,7 @@
         <button id="btnBatchOut" class="btn ghost">Browse</button>
       </div>
       <label class="check"><input type="checkbox" id="batchCert" checked> Add a Certificate of Completion page</label>
+      <div id="digitalBatch" class="digital"></div>
     </aside>
 
     <section class="viewer-wrap">
@@ -229,7 +231,7 @@
   <main id="view-verify" class="single-view hidden">
     <section class="panel wide-panel">
       <h2>Verify a signed PDF</h2>
-      <p class="hint">Checks the PDF against the seal file saved beside it (<code>name_signed.pdf.seal.json</code>).</p>
+      <p class="hint">Checks the digital signatures and the Signy seal inside the PDF. Nothing is sent anywhere.</p>
       <div class="row gap"><button id="btnVerifyPick" class="btn">Choose signed PDF…</button></div>
       <div id="verifyResult" class="verify"></div>
     </section>
@@ -254,11 +256,24 @@
     </form>
   </dialog>
 
+  <!-- Certificate password -->
+  <dialog id="passDialog" class="dialog narrow" aria-labelledby="passTitle">
+    <form method="dialog" class="dialog-body">
+      <h2 id="passTitle">Certificate password</h2>
+      <p class="hint">For <strong id="passFile"></strong>. Signy uses it once and does not save it.</p>
+      <input id="passInput" class="input" type="password" autocomplete="off" aria-labelledby="passTitle">
+      <div class="dialog-actions reverse">
+        <button type="submit" value="ok" class="btn primary">Sign</button>
+        <button type="submit" value="cancel" class="btn ghost">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- About -->
   <dialog id="aboutDialog" class="dialog about" aria-labelledby="aboutTitle">
     <div class="dialog-body">
       <header class="about-head">
-        <span class="logo" aria-hidden="true">S</span>
+        <img class="logo" src="icon.svg" alt="">
         <div>
           <h2 id="aboutTitle">Signy</h2>
           <div class="muted">Version <span id="aboutVersion">…</span> · Alpha preview · by znraznra</div>
@@ -269,11 +284,15 @@
           fields, sign one document, several or a whole batch, and check later that a signed file has not changed.</p>
 
         <h3>Private by default</h3>
-        <p>Your documents, signatures and keys stay on this computer. Signy sends nothing over a network.</p>
+        <p>Your documents, signatures and keys stay on this computer. Signy goes online only when you choose a digital
+          signature level that needs a timestamp server, and never sends your document.</p>
 
         <h3>Know the limits</h3>
-        <p>The seal shows that a PDF has not changed since Signy sealed it. It is <strong>not</strong> a qualified or
-          PAdES digital signature. Signing keys are stored unencrypted in your app data folder.</p>
+        <p>The seal shows that a PDF has not changed since Signy sealed it. On its own it is not a digital signature
+          that others can check. With your own certificate, Signy also adds a PAdES signature (levels B-B to B-LTA).
+          Who trusts it depends on who issued your certificate, and no app can make a signature "qualified" in law.</p>
+        <p>PAdES support is new and not yet checked in Adobe Reader. Revocation is checked with CRLs, not OCSP.
+          Signy's sealing key is stored unencrypted in your app data folder. Your certificate password is never saved.</p>
 
         <h3>Problems and ideas</h3>
         <p>Report them on GitHub, at github.com/znraznra/signy/issues. Say which version you use and what you did.
@@ -288,6 +307,7 @@
           <li><strong>Rust</strong> for the PDF engine and the app itself</li>
           <li><strong>Tauri 2</strong> with Microsoft Edge WebView2 for the window (Apache-2.0 or MIT)</li>
           <li>Plain HTML, CSS and JavaScript for the interface</li>
+          <li><strong>Windows CryptoAPI</strong> for certificate signatures and timestamps</li>
         </ul>
 
         <h3>Attribution</h3>
@@ -301,6 +321,7 @@
           <li><strong>tiny-skia</strong> (BSD-3-Clause), draws typed signatures</li>
           <li><strong>image</strong> (MIT or Apache-2.0), reads signature pictures</li>
           <li><strong>ed25519-dalek</strong> (BSD-3-Clause) and <strong>sha2</strong> (MIT or Apache-2.0), seal documents</li>
+          <li><strong>windows-sys</strong> by Microsoft (MIT or Apache-2.0), calls Windows</li>
           <li>Other Rust libraries, each under its own licence</li>
         </ul>
 

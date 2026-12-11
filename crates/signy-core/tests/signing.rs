@@ -2,7 +2,7 @@ use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use lopdf::Document;
 use signy_core::fields::{Field, FieldKind, FieldValue, Values};
-use signy_core::seal::{self, Seal};
+use signy_core::seal;
 use signy_core::{batch, decode_base64, sign_document, SignRequest};
 
 fn key() -> SigningKey {
@@ -88,23 +88,33 @@ fn signs_document_and_seal_verifies() {
     let signers = vec!["Alice".to_string()];
     let req = SignRequest {
         pdf: &pdf, file_name: "contract.pdf", fields: &fields, values: &values,
-        signers: &signers, append_certificate: true, signed_at: Utc::now(),
+        signers: &signers, append_certificate: true, signed_at: Utc::now(), digital: None,
     };
     let out = sign_document(&req, &key()).expect("sign");
     let doc = Document::load_mem(&out.pdf).expect("output parses");
     assert_eq!(doc.get_pages().len(), 3, "two pages plus certificate");
 
-    let report = seal::verify(&out.pdf, &out.seal).unwrap();
-    assert!(report.hash_matches && report.signature_valid);
+    // The seal travels inside the PDF.
+    let report = seal::verify_embedded(&out.pdf).unwrap().expect("a seal");
+    assert!(report.hash_matches && report.signature_valid && !report.certificate_added);
+    assert_eq!(report.signers, signers);
 
+    // One changed byte in the sealed file.
     let mut tampered = out.pdf.clone();
-    tampered.push(b'\n');
-    let report = seal::verify(&tampered, &out.seal).unwrap();
-    assert!(!report.hash_matches);
+    tampered[7] = if tampered[7] == b'7' { b'6' } else { b'7' };
+    assert!(!seal::verify_embedded(&tampered).unwrap().expect("a seal").hash_matches);
 
-    let json = serde_json::to_string(&out.seal).unwrap();
-    let back: Seal = serde_json::from_str(&json).unwrap();
-    assert!(seal::verify(&out.pdf, &back).unwrap().signature_valid);
+    // A page rewritten by appending to the file.
+    let appended = signy_core::incremental::append(&out.pdf, |doc| {
+        let page = doc.get_pages()[&1];
+        let content = doc.get_page_contents(page)[0];
+        doc.objects.insert(content, lopdf::Object::Stream(lopdf::Stream::new(lopdf::Dictionary::new(), b"q Q".to_vec())));
+        Ok(())
+    })
+    .unwrap();
+    assert!(!seal::verify_embedded(&appended).unwrap().expect("a seal").hash_matches);
+
+    assert!(seal::verify_embedded(&pdf).unwrap().is_none(), "an unsigned PDF has no seal");
 }
 
 #[test]
@@ -117,7 +127,7 @@ fn rejects_missing_required_and_bad_types() {
     let signers = vec!["Alice".to_string()];
     let req = SignRequest {
         pdf: &pdf, file_name: "c.pdf", fields: &fields, values: &values,
-        signers: &signers, append_certificate: false, signed_at: Utc::now(),
+        signers: &signers, append_certificate: false, signed_at: Utc::now(), digital: None,
     };
     assert!(sign_document(&req, &key()).is_err());
 
@@ -136,7 +146,7 @@ fn rotated_page_is_accepted_and_signed() {
         let signers = vec!["Alice".to_string()];
         let req = SignRequest {
             pdf: &pdf, file_name: "r.pdf", fields: &fields, values: &values,
-            signers: &signers, append_certificate: false, signed_at: Utc::now(),
+            signers: &signers, append_certificate: false, signed_at: Utc::now(), digital: None,
         };
         let out = sign_document(&req, &key()).expect("rotated sign");
         Document::load_mem(&out.pdf).expect("parses");
@@ -181,7 +191,7 @@ fn sign_text(name: &str) -> Result<signy_core::SignedDocument, signy_core::Error
     let signers = vec!["Alice".to_string()];
     let req = SignRequest {
         pdf: &pdf, file_name: "u.pdf", fields: &fields, values: &values,
-        signers: &signers, append_certificate: true, signed_at: Utc::now(),
+        signers: &signers, append_certificate: true, signed_at: Utc::now(), digital: None,
     };
     sign_document(&req, &key())
 }

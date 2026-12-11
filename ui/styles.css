@@ -28,10 +28,7 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
   background: var(--accent); color: #fff;
 }
 .brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 8px; }
-.logo {
-  display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 6px;
-  background: #fff; color: var(--accent); font-weight: 800;
-}
+.logo { width: 26px; height: 26px; vertical-align: middle; }
 .tabs { display: flex; gap: 4px; }
 .tab {
   background: transparent; color: #dbe6f5; border: 0; padding: 7px 12px; border-radius: 6px; cursor: pointer; font: inherit;
@@ -167,7 +164,7 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
 .about { width: min(600px, 92vw); }
 .about-head { display: flex; align-items: center; gap: 12px; }
 .about-head h2 { margin: 0; }
-.about-head .logo { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 10px; background: var(--accent); color: #fff; font-size: 24px; font-weight: 700; }
+.about-head .logo { width: 44px; height: 44px; }
 .about-body { max-height: min(60vh, 520px); overflow: auto; margin: 12px 0; padding-right: 8px; line-height: 1.5; font-size: 13px; }
 .about-body h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 4px; }
 .about-body p { margin: 4px 0; }
@@ -186,3 +183,16 @@ code { background: #eef1f5; padding: 1px 4px; border-radius: 4px; }
 .verify .yes { color: var(--ok); font-weight: 600; }
 .verify .no { color: var(--bad); font-weight: 600; }
 .verify .warn { color: var(--warn); font-weight: 600; }
+
+/* digital signature controls, password prompt and verification cards */
+.digital label { display: block; font-size: 12px; color: var(--muted); margin-top: 8px; }
+.digital .row, .digital label .input { margin-top: 4px; }
+.digital > .input, .digital label .input { width: 100%; }
+.digital .row .input { flex: 1; min-width: 0; }
+.dialog.narrow { width: min(400px, 92vw); }
+.dialog-actions.reverse { flex-direction: row-reverse; justify-content: flex-start; }
+.res .note { font-size: 12px; margin: 3px 0; }
+.sigcheck { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.panel .sigcheck h3 { margin: 0; }
+.verify .line > span:first-child { flex: 0 0 1em; text-align: center; }
+.verify .key { word-break: break-all; font-size: 12px; }

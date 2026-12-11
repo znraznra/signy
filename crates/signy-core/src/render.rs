@@ -273,9 +273,40 @@ fn draw_field(
     Ok(())
 }
 
+/// Where a field sits in display space: (left, bottom, right, top).
+fn display_rect(f: &Field, geom: &PageGeom) -> (f64, f64, f64, f64) {
+    let (wd, hd) = geom.display_size();
+    (f.x * wd, (1.0 - f.y - f.h) * hd, (f.x + f.w) * wd, (1.0 - f.y) * hd)
+}
+
+/// Draws one value, embedding its image if it has one under the name `image_name`.
+#[allow(clippy::too_many_arguments)]
+fn draw_value(
+    doc: &mut Document,
+    out: &mut Vec<u8>,
+    fonts: &mut Fonts,
+    rect: (f64, f64, f64, f64),
+    value: &FieldValue,
+    image_name: String,
+    xobjects: &mut Vec<(String, ObjectId)>,
+    sources: &mut BTreeSet<usize>,
+) -> Result<(), SignyError> {
+    let mut image = None;
+    if let FieldValue::Image { data } = value {
+        let img = decode_image(&crate::decode_base64(data)?)?;
+        let (iw, ih) = (img.width as f64, img.height as f64);
+        xobjects.push((image_name.clone(), add_image(doc, img)));
+        image = Some((image_name, iw, ih));
+    }
+    draw_field(out, fonts, rect, value, image.as_ref().map(|(n, w, h)| (n.as_str(), *w, *h)), sources)
+}
+
+fn page_id(doc: &Document, index: u32) -> Result<ObjectId, SignyError> {
+    doc.get_pages().get(&(index + 1)).copied().ok_or_else(|| SignyError::Pdf(format!("page {} not found", index)))
+}
+
 /// Places every filled field onto its page. Fields without a value are left blank.
 pub fn place_fields(doc: &mut Document, fields: &[Field], values: &Values, fonts: &mut Fonts) -> Result<(), SignyError> {
-    let pages = doc.get_pages();
     let mut by_page: BTreeMap<u32, Vec<&Field>> = BTreeMap::new();
     for f in fields {
         if values.contains_key(&f.id) {
@@ -283,9 +314,8 @@ pub fn place_fields(doc: &mut Document, fields: &[Field], values: &Values, fonts
         }
     }
     for (page_index, page_fields) in by_page {
-        let page_id = *pages.get(&(page_index + 1)).ok_or_else(|| SignyError::Pdf(format!("page {} not found", page_index)))?;
-        let geom = page_geometry(doc, page_id)?;
-        let (wd, hd) = geom.display_size();
+        let page = page_id(doc, page_index)?;
+        let geom = page_geometry(doc, page)?;
         let m = geom.display_matrix();
 
         let mut ops = Vec::new();
@@ -293,21 +323,65 @@ pub fn place_fields(doc: &mut Document, fields: &[Field], values: &Values, fonts
         let mut xobjects = Vec::new();
         let mut sources = BTreeSet::new();
         for (i, f) in page_fields.iter().enumerate() {
-            let value = &values[&f.id];
-            let rect = (f.x * wd, (1.0 - f.y - f.h) * hd, (f.x + f.w) * wd, (1.0 - f.y) * hd);
-            let mut image = None;
-            if let FieldValue::Image { data } = value {
-                let img = decode_image(&crate::decode_base64(data)?)?;
-                let name = format!("SgyI{}", i);
-                let (iw, ih) = (img.width as f64, img.height as f64);
-                xobjects.push((name.clone(), add_image(doc, img)));
-                image = Some((name, iw, ih));
-            }
-            draw_field(&mut ops, fonts, rect, value, image.as_ref().map(|(n, w, h)| (n.as_str(), *w, *h)), &mut sources)?;
+            let rect = display_rect(f, &geom);
+            draw_value(doc, &mut ops, fonts, rect, &values[&f.id], format!("SgyI{i}"), &mut xobjects, &mut sources)?;
         }
         ops.extend_from_slice(b"Q\n");
-        let fonts_used: Vec<(String, lopdf::ObjectId)> = sources.iter().map(|s| (resource_name(*s), fonts.id(*s))).collect();
-        append_content(doc, page_id, ops, &xobjects, &fonts_used)?;
+        let fonts_used: Vec<(String, ObjectId)> = sources.iter().map(|s| (resource_name(*s), fonts.id(*s))).collect();
+        append_content(doc, page, ops, &xobjects, &fonts_used)?;
+    }
+    Ok(())
+}
+
+/// The same drawing as `place_fields`, as locked annotations that leave page content
+/// untouched. Needed for PDFs that already carry a digital signature.
+pub fn stamp_annotations(doc: &mut Document, fields: &[Field], values: &Values, fonts: &mut Fonts) -> Result<(), SignyError> {
+    for (i, f) in fields.iter().enumerate() {
+        let Some(value) = values.get(&f.id) else { continue };
+        let page = page_id(doc, f.page)?;
+        let geom = page_geometry(doc, page)?;
+        let rect = display_rect(f, &geom);
+
+        let mut ops = Vec::new();
+        let mut xobjects = Vec::new();
+        let mut sources = BTreeSet::new();
+        draw_value(doc, &mut ops, fonts, rect, value, format!("SgyI{i}"), &mut xobjects, &mut sources)?;
+
+        let mut images = Dictionary::new();
+        for (name, id) in xobjects {
+            images.set(name.into_bytes(), Object::Reference(id));
+        }
+        let mut faces = Dictionary::new();
+        for s in sources {
+            faces.set(resource_name(s).into_bytes(), Object::Reference(fonts.id(s)));
+        }
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(images));
+        resources.set("Font", Object::Dictionary(faces));
+
+        let real = |v: f64| Object::Real(v as _);
+        let mut form = Dictionary::new();
+        form.set("Type", Object::Name(b"XObject".to_vec()));
+        form.set("Subtype", Object::Name(b"Form".to_vec()));
+        form.set("BBox", vec![real(rect.0), real(rect.1), real(rect.2), real(rect.3)]);
+        form.set("Matrix", geom.display_matrix().into_iter().map(real).collect::<Vec<_>>());
+        form.set("Resources", Object::Dictionary(resources));
+        let form = doc.add_object(Object::Stream(Stream::new(form, ops)));
+
+        let a = geom.display_to_user(rect.0, rect.1);
+        let b = geom.display_to_user(rect.2, rect.3);
+        let mut appearance = Dictionary::new();
+        appearance.set("N", Object::Reference(form));
+        let mut annot = Dictionary::new();
+        annot.set("Type", Object::Name(b"Annot".to_vec()));
+        annot.set("Subtype", Object::Name(b"Stamp".to_vec()));
+        annot.set("Rect", vec![real(a.0.min(b.0)), real(a.1.min(b.1)), real(a.0.max(b.0)), real(a.1.max(b.1))]);
+        annot.set("AP", Object::Dictionary(appearance));
+        annot.set("F", 132i64); // print, locked
+        annot.set("P", Object::Reference(page));
+        annot.set("T", crate::pades::text_string(&f.signer));
+        let annot = doc.add_object(annot);
+        crate::pades::push_ref(doc, page, "Annots", annot)?;
     }
     Ok(())
 }

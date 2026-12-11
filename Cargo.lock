@@ -3435,6 +3435,7 @@ dependencies = [
  "tiny-skia",
  "ttf-parser",
  "unicode-bidi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
