@@ -10,6 +10,15 @@ use tauri::Manager;
 
 fn main() {
     tauri::Builder::default()
+        // Must be the first plugin: a second launch exits here, before it can
+        // touch the library, and the running window comes to the front instead.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = commands::data_dir(app.handle()).map_err(|e| e.to_string())?;

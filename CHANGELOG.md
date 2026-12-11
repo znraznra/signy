@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Only one copy of Signy runs at a time. Opening it again brings the open window to the front.
+
 ## 0.1.0 (preview), 11 December 2026
 
 The first public release of Signy, a Windows app for signing PDFs on your own computer. Your documents are never uploaded.
